@@ -6423,12 +6423,12 @@ fn draw_block_wire_level(
 fn bind_and_draw_block_wire(pass: &mut wgpu::RenderPass<'_>, wire: &wire_gpu::BlockWireGpu) {
     let arena = wire.arena.as_ref();
     pass.set_bind_group(1, arena.bind_group.as_ref(), &[wire.const_offset]);
-    match &arena.vertex_buffer {
-        Some(vertices) => {
-            pass.set_vertex_buffer(0, vertices.slice(..));
+    match arena.mode {
+        wire_gpu::WirePipelineMode::Packed => {
+            pass.set_vertex_buffer(0, arena.geometry.slice(..));
             pass.set_vertex_buffer(1, arena.instance_buffer.slice(..));
         }
-        None => pass.set_vertex_buffer(0, arena.instance_buffer.slice(..)),
+        wire_gpu::WirePipelineMode::IndexedStorage => pass.set_vertex_buffer(0, arena.instance_buffer.slice(..)),
     }
     pass.draw(
         wire.first_vertex..wire.first_vertex + wire.vertex_count,
@@ -6941,7 +6941,8 @@ fn duplicate_analytic(
             Some(arena) => std::sync::Arc::clone(arena),
             None => {
                 let arena = std::sync::Arc::new(wire_gpu::BlockArena {
-                    vertex_buffer: gpu.arena.vertex_buffer.clone(),
+                    geometry: gpu.arena.geometry.clone(),
+                    mode: gpu.arena.mode,
                     instance_buffer: copy(&gpu.arena.instance_buffer)?,
                     bind_group: std::sync::Arc::clone(&gpu.arena.bind_group),
                     bytes: gpu.arena.bytes,

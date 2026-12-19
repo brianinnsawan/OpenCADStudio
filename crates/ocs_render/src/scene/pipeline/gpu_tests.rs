@@ -87,6 +87,18 @@ fn block_edits_preserve_cache_coordinates_and_arena_partition() {
     );
     assert_eq!(original[0].geometry_id(), unchanged[0].geometry_id());
     assert_eq!(original[0].instance_count, 2);
+    assert_eq!(original[0].arena.geometry, unchanged[0].arena.geometry);
+    assert_ne!(original[0].arena.instance_buffer, unchanged[0].arena.instance_buffer);
+    let third = block(3, 30.0);
+    let copied = pipeline.upload_block_wires(
+        &device,
+        &queue,
+        &[(&first).into(), (&second).into(), (&third).into()],
+        &depth,
+        &mut block_geometry,
+    );
+    assert_eq!(copied[0].instance_count, 3);
+    assert_eq!(original[0].arena.geometry, copied[0].arena.geometry);
 
     let removed = pipeline.upload_block_wires(
         &device,
@@ -100,6 +112,7 @@ fn block_edits_preserve_cache_coordinates_and_arena_partition() {
         removed[0].geometry_id(),
         "removing the base instance must replace vertices baked at its old position"
     );
+    assert_ne!(original[0].arena.geometry, removed[0].arena.geometry);
     let moved = block(2, 30.0);
     let moved_gpu = pipeline.upload_block_wires(
         &device,

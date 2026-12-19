@@ -511,9 +511,9 @@ impl BlockWireInstance {
 /// addressed by `first_vertex`, and their placements in one instance buffer
 /// addressed by `first_instance`.
 pub struct BlockArena {
-    /// Packed mode only; `None` in storage mode, where the segments reach the
-    /// shader through `bind_group` instead.
-    pub vertex_buffer: Option<wgpu::Buffer>,
+    /// Immutable geometry, bound as a vertex buffer only in packed mode.
+    pub geometry: wgpu::Buffer,
+    pub mode: WirePipelineMode,
     pub instance_buffer: wgpu::Buffer,
     pub bind_group: std::sync::Arc<wgpu::BindGroup>,
     /// Device bytes of the three buffers, for the live-memory report.
@@ -1397,12 +1397,42 @@ pub fn wire_draw_depth(
 /// Vertices use the first instance's world coordinates, so changing that base
 /// must invalidate the geometry as well as rebuild the relative placements.
 ///
-/// The cache holds the records rather than device buffers: the buffers are
-/// packed arenas shared by every definition of a build, so they cannot be kept
-/// per definition, and re-packing them is a handful of writes while re-emitting
-/// the records is the expensive half.
-pub type BlockGeometryCache =
-    rustc_hash::FxHashMap<BlockGeometryKey, std::sync::Arc<BlockGeometryRecords>>;
+/// A new placement can reuse a whole immutable segment buffer even when
+/// its constants and instance list change. Keep only weak references to the
+/// preceding upload, so closing a viewport still frees its device memory.
+#[derive(Default)]
+pub struct BlockGeometryCache {
+    records: rustc_hash::FxHashMap<BlockGeometryKey, std::sync::Arc<BlockGeometryRecords>>,
+    previous: Vec<UploadedChunk>,
+    device: Option<wgpu::Device>,
+    error_epoch: usize,
+}
+
+impl BlockGeometryCache {
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.previous.clear();
+        self.device = None;
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+}
+
+type RecordSpan = (std::sync::Arc<BlockGeometryRecords>, std::ops::Range<usize>);
+
+struct UploadedChunk {
+    spans: Vec<RecordSpan>,
+    arena: std::sync::Weak<BlockArena>,
+}
+
+fn same_spans(a: &[RecordSpan], b: &[RecordSpan]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|((left, lr), (right, rr))| {
+        std::sync::Arc::ptr_eq(left, right) && lr == rr
+    })
+}
 
 /// How this device draws block wires. The layout and the mode are decided
 /// together when the pipeline is built and are never chosen independently, so
@@ -1619,7 +1649,7 @@ impl BlockWireGpu {
             // Reuse this definition's records when they are already emitted.
             let geometry = match cache
                 .as_deref()
-                .and_then(|c| c.get(&cache_key))
+                .and_then(|c| c.records.get(&cache_key))
                 .map(std::sync::Arc::clone)
             {
                 Some(hit) => hit,
@@ -1655,7 +1685,7 @@ impl BlockWireGpu {
                     // records into fresh buffers instead of caching a buffer
                     // the device condemned under a key that keeps hitting it.
                     if let Some(cache) = cache.as_deref_mut() {
-                        cache.insert(cache_key, std::sync::Arc::clone(&built));
+                        cache.records.insert(cache_key, std::sync::Arc::clone(&built));
                     }
                     built
                 }
@@ -1741,16 +1771,16 @@ impl BlockWireGpu {
             }
         }
         // Release geometry that this build no longer uses.
-        if let Some(cache) = cache {
-            cache.retain(|key, _| live_keys.contains(key));
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.records.retain(|key, _| live_keys.contains(key));
         }
         block_mark("pushed");
-        let out = arena.finish(device, queue, const_bgl);
+        let out = arena.finish(device, queue, const_bgl, cache);
         block_mark("finished");
         if crate::perf::enabled() && arena.segments > 0 {
             crate::perf_record!(
                 "[perf] block-wire-geometry mode={} definitions={} arenas={} batches={} \
-segments={} bytes={} bytes_if_per_definition={} emitted={}",
+segments={} bytes={} bytes_if_per_definition={} emitted={} reused_bytes={}",
                 if mode.uses_storage() {
                     "storage"
                 } else {
@@ -1763,6 +1793,7 @@ segments={} bytes={} bytes_if_per_definition={} emitted={}",
                 arena.bytes,
                 BlockArenaBuilder::per_definition_bytes(definitions),
                 emitted_segments,
+                arena.reused_bytes,
             );
         }
         let tracking = tracked.map(|lists| {
@@ -1847,6 +1878,7 @@ struct BlockArenaBuilder {
     /// Keep what each arena draws for its levels of detail.
     lod: bool,
     /// Totals for the perf line.
+    reused_bytes: u64,
     arenas: usize,
     segments: usize,
     bytes: u64,
@@ -1854,7 +1886,9 @@ struct BlockArenaBuilder {
 
 #[derive(Default)]
 struct BlockArenaChunk {
-    verts: Vec<BlockWireVertex>,
+    // Defer packing until we know whether this exact stream is resident.
+    spans: Vec<RecordSpan>,
+    vertices: usize,
     consts: Vec<WireConst>,
     instances: Vec<BlockWireInstance>,
     batches: Vec<PendingBlockBatch>,
@@ -1895,6 +1929,7 @@ impl BlockArenaBuilder {
             const_stride,
             chunks: Vec::new(),
             lod: false,
+            reused_bytes: 0,
             arenas: 0,
             segments: 0,
             bytes: 0,
@@ -1932,20 +1967,14 @@ impl BlockArenaBuilder {
             while placed < geometry.records.len() {
                 let index = self.chunk_with_room(run.len());
                 let chunk = &mut self.chunks[index];
-                let room = (self.max_verts - chunk.verts.len()) / self.per_segment;
+                let room = (self.max_verts - chunk.vertices) / self.per_segment;
                 let take = room.min(geometry.records.len() - placed);
                 // Segments already in this arena, times the six vertices the
                 // shader spends on each: storage mode divides `vertex_index` by
                 // six to index the record, packed mode finds the six copies.
-                let first_vertex = (chunk.verts.len() / self.per_segment) as u32 * 6;
-                let records = &geometry.records[placed..placed + take];
-                if self.per_segment == 1 {
-                    chunk.verts.extend_from_slice(records);
-                } else {
-                    for record in records {
-                        chunk.verts.extend_from_slice(&[*record; 6]);
-                    }
-                }
+                let first_vertex = (chunk.vertices / self.per_segment) as u32 * 6;
+                chunk.spans.push((std::sync::Arc::clone(geometry), placed..placed + take));
+                chunk.vertices += take * self.per_segment;
                 let const_offset = (chunk.consts.len() * self.const_stride) as u32;
                 chunk.consts.push(geometry.constant);
                 let first_instance = chunk.instances.len() as u32;
@@ -1989,8 +2018,8 @@ impl BlockArenaBuilder {
     ) -> Option<(usize, u32)> {
         let index = self.chunks.len().checked_sub(1)?;
         let chunk = &mut self.chunks[index];
-        let room = (self.max_verts - chunk.verts.len()) / self.per_segment;
-        let end = (chunk.verts.len() / self.per_segment) as u32 * 6;
+        let room = (self.max_verts - chunk.vertices) / self.per_segment;
+        let end = (chunk.vertices / self.per_segment) as u32 * 6;
         let last = chunk.batches.last_mut()?;
         let fits = room >= geometry.records.len()
             && last.is_3d_mesh_edge == mesh_edge
@@ -2001,13 +2030,8 @@ impl BlockArenaBuilder {
         if !fits {
             return None;
         }
-        if self.per_segment == 1 {
-            chunk.verts.extend_from_slice(&geometry.records);
-        } else {
-            for record in &geometry.records {
-                chunk.verts.extend_from_slice(&[*record; 6]);
-            }
-        }
+        chunk.spans.push((std::sync::Arc::clone(geometry), 0..geometry.records.len()));
+        chunk.vertices += geometry.records.len() * self.per_segment;
         last.vertex_count += geometry.records.len() as u32 * 6;
         if self.lod {
             last.parts
@@ -2022,7 +2046,7 @@ impl BlockArenaBuilder {
     /// never exceeds one arena's budget, so a fresh arena always has room.
     fn chunk_with_room(&mut self, instances: usize) -> usize {
         let fits = self.chunks.last().is_some_and(|chunk| {
-            self.max_verts - chunk.verts.len() >= self.per_segment
+            self.max_verts - chunk.vertices >= self.per_segment
                 && chunk.consts.len() < self.max_consts
                 && self.max_instances - chunk.instances.len() >= instances
         });
@@ -2038,10 +2062,22 @@ impl BlockArenaBuilder {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         const_bgl: &wgpu::BindGroupLayout,
+        mut cache: Option<&mut BlockGeometryCache>,
     ) -> Vec<BlockWireGpu> {
         let storage = self.mode.uses_storage();
         let mut out = Vec::new();
-        for chunk in std::mem::take(&mut self.chunks) {
+        let mut previous = Vec::new();
+        if let Some(cache) = cache.as_deref_mut() {
+            let epoch = super::gpu_errors_seen();
+            if cache.device.as_ref() == Some(device) && cache.error_epoch == epoch {
+                previous = std::mem::take(&mut cache.previous);
+            } else {
+                cache.previous.clear();
+                cache.device = Some(device.clone());
+                cache.error_epoch = epoch;
+            }
+        }
+        for (index, chunk) in std::mem::take(&mut self.chunks).into_iter().enumerate() {
             let mut const_bytes = vec![0u8; chunk.consts.len() * self.const_stride];
             for (slot, cst) in chunk.consts.iter().enumerate() {
                 let at = slot * self.const_stride;
@@ -2056,21 +2092,35 @@ impl BlockArenaBuilder {
                 std::mem::size_of::<WireConst>(),
                 wgpu::BufferUsages::UNIFORM,
             );
-            let geometry = super::gpu_upload::upload_buffer(
-                device,
-                queue,
-                if storage {
-                    "block_wire.segments"
-                } else {
-                    "block_wire.vertices"
-                },
-                &chunk.verts,
-                if storage {
-                    wgpu::BufferUsages::STORAGE
-                } else {
-                    wgpu::BufferUsages::VERTEX
-                },
-            );
+            // Only reuse an exact match, including split ranges and joined
+            // definitions in draw order. Never share mutable placement data.
+            let resident = previous.get(index)
+                .filter(|old| same_spans(&old.spans, &chunk.spans))
+                .and_then(|old| old.arena.upgrade())
+                .filter(|arena| arena.mode == self.mode);
+            let geometry = if let Some(arena) = resident {
+                self.reused_bytes += arena.geometry.size();
+                arena.geometry.clone()
+            } else {
+                let mut verts = Vec::with_capacity(chunk.vertices);
+                for (geometry, range) in &chunk.spans {
+                    let records = &geometry.records[range.clone()];
+                    if storage {
+                        verts.extend_from_slice(records);
+                    } else {
+                        for record in records {
+                            verts.extend_from_slice(&[*record; 6]);
+                        }
+                    }
+                }
+                debug_assert_eq!(verts.len(), chunk.vertices);
+                super::gpu_upload::upload_buffer(
+                    device, queue,
+                    if storage { "block_wire.segments" } else { "block_wire.vertices" },
+                    &verts,
+                    if storage { wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::VERTEX },
+                )
+            };
             let instance_buffer =
                 instance_buffer(device, queue, "block_wire.instances", &chunk.instances);
             let mut entries = vec![wgpu::BindGroupEntry {
@@ -2126,12 +2176,19 @@ impl BlockArenaBuilder {
                 .flatten()
                 .map(std::sync::Arc::new);
             let arena = std::sync::Arc::new(BlockArena {
-                vertex_buffer: (!storage).then(|| geometry.clone()),
+                geometry,
+                mode: self.mode,
                 instance_buffer,
                 bind_group,
                 bytes,
                 lod,
             });
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.previous.push(UploadedChunk {
+                    spans: chunk.spans,
+                    arena: std::sync::Arc::downgrade(&arena),
+                });
+            }
             out.extend(chunk.batches.into_iter().enumerate().map(|(index, pending)| BlockWireGpu {
                 arena: std::sync::Arc::clone(&arena),
                 first_vertex: pending.first_vertex,
