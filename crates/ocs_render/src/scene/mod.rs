@@ -8245,6 +8245,29 @@ impl Scene {
             })
     }
 
+    /// A newly copied block has no old fills to remove. Check its definition
+    /// once per batch, even if many copies were made. A modified reference
+    /// may have switched away from a filled block, so keep invalidating it.
+    /// Removals still use the pre-erase journal bits.
+    fn viewport_hatches_current(&self, epoch: u64) -> bool {
+        let memo = RefCell::new(std::collections::HashMap::new());
+        self.category_cache_valid_with_kind(
+            epoch,
+            CACHE_CATEGORY_HATCH | CACHE_CATEGORY_INSERT_HATCH,
+            |handle, kind| {
+                if kind == ChangeKind::Added {
+                    return self.models.hatches.contains_key(&handle)
+                        || self.insert_may_place_hatches(handle, &memo);
+                }
+                self.models.hatches.contains_key(&handle)
+                    || matches!(
+                        self.session.document.get_entity(handle),
+                        Some(EntityType::Insert(_))
+                    )
+            },
+        )
+    }
+
     /// Bring a stale resident hatch list up to date by redoing only the
     /// INSERTs that changed since it was built. `None` whenever that is not
     /// provably equivalent to a full rebuild (no replayable journal, a direct
@@ -8287,7 +8310,7 @@ impl Scene {
         let mut redo: rustc_hash::FxHashSet<Handle> = rustc_hash::FxHashSet::default();
         let mut rebuilt_inserts: rustc_hash::FxHashSet<Handle> = rustc_hash::FxHashSet::default();
         let mut rebuilt_direct = Vec::new();
-        for (handle, _) in &changes {
+        for (handle, kind) in &changes {
             if self.models.hatches.contains_key(handle) {
                 // Direct hatches can be updated by handle. A hatch inside a
                 // block can affect many placements and still needs the full
@@ -8305,12 +8328,21 @@ impl Scene {
                 continue;
             }
             match self.session.document.get_entity(*handle) {
-                // Gone: harmless when it drew fills as a reference, unknown
-                // otherwise (it may have been a direct fill).
-                None => {
-                    if !known_hosts.contains(handle) {
+                // A mixed ERASE can remove plain lines alongside filled
+                // blocks. The latest batch still has their pre-erase types.
+                // Older or unclassified removals keep the rebuild fallback.
+                None if !known_hosts.contains(handle) => {
+                    if *kind != ChangeKind::Removed {
                         return None;
                     }
+                    let journal = self.tessellation.geometry_deltas.borrow();
+                    let last = journal.back().filter(|delta| delta.epoch > epoch)?;
+                    let bits = last.removed_categories.get(handle)?;
+                    if bits & (CACHE_CATEGORY_HATCH | CACHE_CATEGORY_INSERT_HATCH) != 0 {
+                        return None;
+                    }
+                }
+                None => {
                     redo.insert(*handle);
                 }
                 Some(EntityType::Insert(_)) => {
@@ -8444,18 +8476,18 @@ impl Scene {
                     // whose expanded block tree can contain hatch fills.
                     Some((cached_epoch, cached_sel, arc))
                         if *cached_sel == sel_sig
-                            && self.category_cache_valid(
+                            && self.category_cache_valid_with_kind(
                                 *cached_epoch,
                                 CACHE_CATEGORY_HATCH | CACHE_CATEGORY_INSERT_HATCH,
-                                |h| {
+                                |h, kind| {
                                     self.models.hatches.contains_key(&h)
                                         || self.insert_may_place_hatches(h, &hatch_memo)
-                                        // An INSERT that drew fills before
-                                        // the edit (repointed to a plain
-                                        // block) still changes the list.
-                                        || self.memos.hatch_hosts.borrow().get(&key).is_some_and(
-                                            |(_, hosts)| hosts.contains(&h),
-                                        )
+                                        // A new handle cannot be in the old list.
+                                        // Searching it for each copied line costs
+                                        // copies × fills on a large reference.
+                                        || (kind == ChangeKind::Modified
+                                            && self.memos.hatch_hosts.borrow().get(&key)
+                                                .is_some_and(|(_, hosts)| hosts.contains(&h)))
                                 },
                             ) =>
                     {
@@ -10293,25 +10325,8 @@ impl Scene {
         } else {
             0
         };
-        // Still the answer while no fill and no block reference changed: an
-        // edit of a line used to rebuild and upload every viewport's fills.
-        // Any changed INSERT counts, whatever block it now shows, since it
-        // may have placed fills before.
         let reuse = match self.caches.frozen_hatch_cache.borrow().get(&key) {
-            Some((e, s, arc))
-                if *s == sel
-                    && self.category_cache_valid(
-                        *e,
-                        CACHE_CATEGORY_HATCH | CACHE_CATEGORY_INSERT_HATCH,
-                        |h| {
-                            self.models.hatches.contains_key(&h)
-                                || matches!(
-                                    self.session.document.get_entity(h),
-                                    Some(EntityType::Insert(_))
-                                )
-                        },
-                    ) =>
-            {
+            Some((e, s, arc)) if *s == sel && self.viewport_hatches_current(*e) => {
                 Some(Arc::clone(arc))
             }
             _ => None,

@@ -2159,18 +2159,10 @@ impl Scene {
                 false,
             )
         };
-        // Still the walk's answer while no fill and no reference changed, as
-        // the viewport fill cache judges it (a new viewport is such an edit).
+        // Apply the same rules as the viewport cache when reusing a walk.
         let last = self.memos.instanced_fills.borrow().get(&inputs).and_then(|last| {
-            self.category_cache_valid(
-                    last.epoch,
-                    crate::scene::CACHE_CATEGORY_HATCH | crate::scene::CACHE_CATEGORY_INSERT_HATCH,
-                    |h| {
-                        self.models.hatches.contains_key(&h)
-                            || matches!(self.session.document.get_entity(h), Some(EntityType::Insert(_)))
-                    },
-                )
-            .then(|| (last.scale, std::sync::Arc::clone(&last.fills)))
+            self.viewport_hatches_current(last.epoch)
+                .then(|| (last.scale, std::sync::Arc::clone(&last.fills)))
         });
         let fills = match last {
             Some((scale, fills)) if scale == annotation_scale_handle => return fills,

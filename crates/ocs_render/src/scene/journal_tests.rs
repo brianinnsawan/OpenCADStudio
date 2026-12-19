@@ -1317,7 +1317,56 @@ fn patched_mesh_models_match_a_full_rebuild() {
 }
 
 #[test]
+fn copying_plain_blocks_keeps_viewport_fills_but_nested_hatches_invalidate_them() {
+    use document::entities::{BoundaryEdge, BoundaryPath, Hatch, Insert, Line, PolylineEdge};
+    use document::types::{Vector2, Vector3};
+
+    let mut hatch = Hatch::new();
+    hatch.is_solid = true;
+    let mut path = BoundaryPath::new();
+    path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+        [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]
+            .into_iter()
+            .map(|p| Vector2::new(p[0], p[1]))
+            .collect(),
+        true,
+    )));
+    hatch.paths.push(path);
+    let mut scene = Scene::new();
+    let at = |name: &str, x| EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0)));
+    scene.define_block_raw("FILLED", Vector3::ZERO, vec![EntityType::Hatch(Box::new(hatch))]);
+    scene.define_block_raw("NESTED", Vector3::ZERO, vec![at("FILLED", 0.0)]);
+    scene.define_block_raw(
+        "PLAIN",
+        Vector3::ZERO,
+        vec![EntityType::Line(Line::from_points(Vector3::ZERO, Vector3::new(1.0, 1.0, 0.0)))],
+    );
+    scene.add_entity(at("FILLED", 0.0));
+    // A frozen layer forces the dedicated viewport path even in model space.
+    let mut frozen = HashSet::default();
+    frozen.insert(Handle::new(0xdead));
+    let view = |scene: &Scene| scene.hatch_models_for_viewport(Handle::NULL, &frozen, false);
+    let before = view(&scene);
+    assert_eq!(before.len(), 1);
+    scene.add_entities((1..=16).map(|x| at("PLAIN", f64::from(x))).collect());
+    assert!(Arc::ptr_eq(&before, &view(&scene)));
+    let nested = scene.add_entity(at("NESTED", 100.0));
+    assert_eq!(view(&scene).len(), 2);
+    scene.erase_entities(&[nested]);
+    assert_eq!(view(&scene).len(), 1);
+}
+
+#[test]
 fn patched_hatch_models_match_a_full_rebuild() {
+    check_hatch_patch(false);
+}
+
+#[test]
+fn mixed_erase_keeps_untouched_fills_and_matches_a_full_rebuild() {
+    check_hatch_patch(true);
+}
+
+fn check_hatch_patch(mixed_erase: bool) {
     use document::entities::{BoundaryEdge, BoundaryPath, Hatch, Insert, PolylineEdge};
     use document::types::{Vector2, Vector3};
 
@@ -1341,11 +1390,21 @@ fn patched_hatch_models_match_a_full_rebuild() {
     let at = |x: f64| EntityType::Insert(Insert::new("FILLED", Vector3::new(x, 0.0, 0.0)));
     let first = s.add_entity(at(0.0));
     let second = s.add_entity(at(10.0));
+    let mut erased = vec![second];
+    if mixed_erase {
+        erased.push(s.add_entity(EntityType::Line(document::entities::Line::from_points(
+            Vector3::ZERO,
+            Vector3::new(5.0, 6.0, 0.0),
+        ))));
+    }
     let before = s.hatch_models_arc();
     assert_eq!(before.len(), 2);
 
-    // One insert leaves, one arrives: the list is patched, not rebuilt.
-    s.erase_entities(&[second]);
+    // A mixed removal must not force the untouched block's fill to rebuild.
+    s.erase_entities(&erased);
+    if mixed_erase {
+        assert_eq!(s.hatch_models_arc().len(), 1);
+    }
     let third = s.add_entity(at(20.0));
     let patched = s.hatch_models_arc();
     assert_eq!(patched.len(), 2);
