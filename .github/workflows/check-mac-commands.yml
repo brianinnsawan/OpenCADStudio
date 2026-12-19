@@ -1,5 +1,8 @@
 name: Check packaged Apple silicon Xref commands
 on:
+  push:
+    branches: [codex/mac-command-check]
+    paths: [.github/workflows/check-mac-commands.yml]
   workflow_dispatch:
     inputs:
       build:
@@ -13,7 +16,28 @@ permissions:
   contents: read
   actions: read
 jobs:
+  wait-for-package:
+    if: github.repository == 'brianinnsawan/OpenCADStudio' && github.ref == 'refs/heads/codex/mac-command-check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - name: Wait for the Apple silicon artifact before reserving a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ inputs.build || '50475590210' }}
+        run: |
+          for attempt in {1..60}; do
+            data=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID/artifacts")
+            if jq -e '.artifacts | any(.name=="OpenCADStudio-macos-arm64-dmg" and .expired==false)' <<<"$data"; then
+              exit 0
+            fi
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID/jobs" --jq '.jobs[] | select(.name|startswith("macos / build-macos (arm64,")) | .conclusion')
+            case "$state" in failure|cancelled|timed_out) echo "Mac build $state"; exit 1 ;; esac
+            sleep 60
+          done
+          exit 1
   check:
+    needs: wait-for-package
     if: github.repository == 'brianinnsawan/OpenCADStudio' && github.ref == 'refs/heads/codex/mac-command-check'
     runs-on: macos-15
     timeout-minutes: 25
@@ -25,7 +49,7 @@ jobs:
       - name: Fetch the existing fork build
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_ID: ${{ inputs.build }}
+          BUILD_ID: ${{ inputs.build || '50475590210' }}
         run: |
           test "$(uname -m)" = arm64
           case "$BUILD_ID" in
