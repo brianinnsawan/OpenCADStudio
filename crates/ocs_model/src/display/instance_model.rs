@@ -436,6 +436,8 @@ const PROTOTYPE_GRID_CACHE: usize = 256;
 /// overlaps. Children with no finite box, and very long ones, are always
 /// returned; the caller still applies its exact box test.
 struct PrototypeGrid {
+    /// Reject only outside the full extent, including the edge cells' outliers.
+    bounds: [f64; 4],
     origin: [f64; 2],
     inv_cell: [f64; 2],
     dims: [usize; 2],
@@ -446,24 +448,56 @@ struct PrototypeGrid {
 }
 
 impl PrototypeGrid {
+    /// A few distant children can put an entire floor plan in one cell.
+    /// Size each affected axis from the central 99% of the finite boxes.
+    /// Cell coordinates saturate at both ends for *both* insertion and
+    /// lookup. A box outside this range is therefore still searchable,
+    /// including when only part of it crosses the edge of the grid.
+    fn grid_bounds(mut bounds: [f64; 4], mut boxes: Vec<[f32; 4]>) -> [f64; 4] {
+        if boxes.len() < 1024 {
+            return bounds;
+        }
+        let trim = boxes.len() / 200;
+        let high = boxes.len() - 1 - trim;
+        for axis in 0..2 {
+            let end = axis + 2;
+            let (_, low_box, _) =
+                boxes.select_nth_unstable_by(trim, |a, b| a[axis].total_cmp(&b[axis]));
+            let lo = f64::from(low_box[axis]);
+            let (_, high_box, _) =
+                boxes.select_nth_unstable_by(high, |a, b| a[end].total_cmp(&b[end]));
+            let hi = f64::from(high_box[end]);
+            let span = hi - lo;
+            if bounds[end] - bounds[axis] > 4.0 * span {
+                bounds[axis] = lo - span * 0.05;
+                bounds[end] = hi + span * 0.05;
+            }
+        }
+        bounds
+    }
+
     fn build(children: &[WireModel]) -> Self {
         let finite = |aabb: [f32; 4]| aabb.iter().all(|v| v.is_finite()) && aabb[0] <= aabb[2] && aabb[1] <= aabb[3];
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut boxes = Vec::with_capacity(children.len());
         for child in children {
             if finite(child.aabb) {
+                boxes.push(child.aabb);
                 let [x0, y0, x1, y1] = child.aabb.map(f64::from);
                 bounds = [bounds[0].min(x0), bounds[1].min(y0), bounds[2].max(x1), bounds[3].max(y1)];
             }
         }
-        let width = (bounds[2] - bounds[0]).max(f64::MIN_POSITIVE);
-        let height = (bounds[3] - bounds[1]).max(f64::MIN_POSITIVE);
+        let core = Self::grid_bounds(bounds, boxes);
+        let width = (core[2] - core[0]).max(f64::MIN_POSITIVE);
+        let height = (core[3] - core[1]).max(f64::MIN_POSITIVE);
         // About four children per cell, shaped like the prototype's box.
         let cells = (children.len() / 4).clamp(1, 1 << 20) as f64;
         let aspect = (width / height).clamp(1e-3, 1e3);
         let nx = (cells * aspect).sqrt().ceil().clamp(1.0, 2048.0) as usize;
         let ny = (cells / nx as f64).ceil().clamp(1.0, 2048.0) as usize;
         let mut grid = Self {
-            origin: [bounds[0], bounds[1]],
+            bounds,
+            origin: [core[0], core[1]],
             inv_cell: [nx as f64 / width, ny as f64 / height],
             dims: [nx, ny],
             cell_start: vec![0; nx * ny + 1],
@@ -526,10 +560,8 @@ impl PrototypeGrid {
     /// ascending (the prototype's own order), each once.
     fn query(&self, query: [f64; 4]) -> Vec<u32> {
         let mut out = self.always.clone();
-        let far = self.origin[0] + self.dims[0] as f64 / self.inv_cell[0];
-        let top = self.origin[1] + self.dims[1] as f64 / self.inv_cell[1];
-        if query[2] < self.origin[0] || query[0] > far || query[3] < self.origin[1] || query[1] > top {
-            out.sort_unstable();
+        let [left, bottom, right, top] = self.bounds;
+        if query[2] < left || query[0] > right || query[3] < bottom || query[1] > top {
             return out;
         }
         let span = self.cell_span(query);
@@ -731,6 +763,47 @@ fn translate_double_single(points: &mut [[f32; 3]], lows: &mut Vec<[f32; 3]>, de
 #[cfg(test)]
 mod nested_stub_perf_tests {
     use super::*;
+
+    #[test]
+    fn distant_xref_children_keep_local_queries_small_and_preserve_hits() {
+        let wire = |aabb| WireModel { aabb, ..Default::default() };
+        let mut children: Vec<_> = (0..4096)
+            .map(|i| {
+                let (x, y) = ((i % 64) as f32, (i / 64) as f32);
+                wire([x, y, x + 0.5, y + 0.5])
+            })
+            .collect();
+        children.extend([
+            wire([-76_000_000.0, 2.0, -76_000_000.0, 3.0]),
+            wire([76_000_000.0, 4.0, 76_000_000.0, 5.0]),
+            wire([1.0, -1_000_000.0, 2.0, 1_000_000.0]),
+            wire([-500.0, 10.0, 3.0, 10.5]),
+            wire(WireModel::UNBOUNDED_AABB),
+        ]);
+        let grid = PrototypeGrid::build(&children);
+        let local = [31.0, 31.0, 31.5, 31.5];
+        assert!(grid.query(local).len() < 64, "cursor query scanned the block");
+
+        for q in [
+            local,
+            [-76_000_000.0, 2.0, -76_000_000.0, 2.0],
+            [76_000_000.0, 5.0, 76_000_000.0, 5.0],
+            [1.5, 999_999.0, 1.5, 999_999.0],
+            [-300.0, 10.0, -299.0, 10.5],
+            [200.0, 200.0, 201.0, 201.0],
+            [-1e9, -1e9, 1e9, 1e9],
+            [1e9, 1e9, 1e9, 1e9],
+        ] {
+            let overlaps = |&i: &u32| {
+                let [x0, y0, x1, y1] = children[i as usize].aabb.map(f64::from);
+                x0 <= q[2] && y0 <= q[3] && x1 >= q[0] && y1 >= q[1]
+            };
+            let expected: Vec<_> = (0..children.len() as u32).filter(overlaps).collect();
+            let mut found = grid.query(q);
+            found.retain(overlaps);
+            assert_eq!(found, expected, "hits or draw order changed at {q:?}");
+        }
+    }
 
     #[test]
     fn nested_stub_expands_only_local_leaves_and_combines_transforms() {
