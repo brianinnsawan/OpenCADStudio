@@ -967,6 +967,7 @@ pub(crate) struct InteractionIndexState {
         usize,
         std::sync::Weak<Vec<crate::scene::WireModel>>,
         f32,
+        bool, // Cursor uses the XY index for this viewport.
     )>,
 }
 

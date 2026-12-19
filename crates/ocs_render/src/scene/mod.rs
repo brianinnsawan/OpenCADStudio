@@ -12282,7 +12282,7 @@ impl Scene {
             let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
             if perf && total_ms >= 50.0 {
                 crate::perf_record!(
-                    "[perf] interaction-overlay {:>7.1}ms keys={} wires={} query={:.1} changed={:.1} gather={:.1} remap={:.1}",
+                    "[perf] interaction-overlay {:>7.1}ms keys={} wires={} query={:.1} changed={:.1} gather={:.1} remap={:.1} path=xy base_epoch={base_epoch} xy_ready={}",
                     total_ms,
                     keys.len(),
                     result.len(),
@@ -12290,6 +12290,7 @@ impl Scene {
                     changed_ms,
                     local_ms,
                     remap_ms,
+                    base.snap_xy_ready(),
                 );
             }
             return result;
@@ -12458,7 +12459,7 @@ impl Scene {
             let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
             if perf && total_ms >= 50.0 {
                 crate::perf_record!(
-                    "[perf] interaction-overlay {:>7.1}ms keys={} wires={} query={:.1} changed={:.1} gather={:.1} remap={:.1}",
+                    "[perf] interaction-overlay {:>7.1}ms keys={} wires={} query={:.1} changed={:.1} gather={:.1} remap={:.1} path=screen base_epoch={base_epoch} xy_ready={}",
                     total_ms,
                     keys.len(),
                     result.len(),
@@ -12466,6 +12467,7 @@ impl Scene {
                     changed_ms,
                     local_ms,
                     remap_ms,
+                    base.snap_xy_ready(),
                 );
             }
             return result;
@@ -12932,6 +12934,14 @@ impl Scene {
         )
     }
 
+    /// Match the actual projected cursor query, including zoom and the
+    /// active viewport. A rotation-only test can disagree near plan view.
+    pub fn uses_xy_index(view_rot: glam::Mat4) -> bool {
+        view_rot.z_axis.x.abs() < 1e-9
+            && view_rot.z_axis.y.abs() < 1e-9
+            && (view_rot.w_axis.w - 1.0).abs() < 1e-6
+    }
+
     fn interaction_candidates_near_impl(
         &self,
         wires: Arc<Vec<WireModel>>,
@@ -12964,9 +12974,7 @@ impl Scene {
             }
             return self.materialize_stubs_cached(InteractionCandidates::all(wires));
         }
-        let flat_ortho = view_rot.z_axis.x.abs() < 1e-9
-            && view_rot.z_axis.y.abs() < 1e-9
-            && (view_rot.w_axis.w - 1.0).abs() < 1e-6;
+        let flat_ortho = Self::uses_xy_index(view_rot);
         // Flat picks bring marker wires in separately. One large PDSIZE
         // marker should never expand the search for every ordinary edge.
         let radius_px = if snap.is_some() {
@@ -13063,9 +13071,7 @@ impl Scene {
         eye: glam::DVec3,
         bounds: iced::Rectangle,
     ) -> crate::scene::pick::interaction_index::InteractionCandidates {
-        let flat_ortho = view_rot.z_axis.x.abs() < 1e-9
-            && view_rot.z_axis.y.abs() < 1e-9
-            && (view_rot.w_axis.w - 1.0).abs() < 1e-6;
+        let flat_ortho = Self::uses_xy_index(view_rot);
         if flat_ortho && self.interaction_source_is_resident(&wires, bounds.height) {
             if let Some(index) = self.cached_interaction_index(&wires) {
                 let pad_px = self.indexed_interaction_pick_radius(&wires, 0.0, bounds.height, true);
@@ -13103,9 +13109,7 @@ impl Scene {
         crate::scene::pick::interaction_index::InteractionCandidates,
         Vec<Handle>,
     ) {
-        let flat_ortho = view_rot.z_axis.x.abs() < 1e-9
-            && view_rot.z_axis.y.abs() < 1e-9
-            && (view_rot.w_axis.w - 1.0).abs() < 1e-6;
+        let flat_ortho = Self::uses_xy_index(view_rot);
         if flat_ortho
             || !self.interaction_source_is_resident(&wires, bounds.height)
             || !self.interaction_index_worthwhile(&wires)
@@ -13190,9 +13194,7 @@ impl Scene {
         eye: glam::DVec3,
         bounds: iced::Rectangle,
     ) -> crate::scene::pick::interaction_index::InteractionCandidates {
-        let flat_ortho = view_rot.z_axis.x.abs() < 1e-9
-            && view_rot.z_axis.y.abs() < 1e-9
-            && (view_rot.w_axis.w - 1.0).abs() < 1e-6;
+        let flat_ortho = Self::uses_xy_index(view_rot);
         if !self.interaction_source_is_resident(&wires, bounds.height)
             || !self.interaction_index_worthwhile(&wires)
         {

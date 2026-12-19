@@ -124,30 +124,71 @@ impl SpatialBvh2 {
 }
 
 struct SpatialBvh3 {
+    leaf_size: usize,
     bvh: parry3d_f64::partitioning::Bvh,
 }
 
 impl SpatialBvh3 {
     fn build<T>(entries: &[Entry3<T>]) -> Self {
+        // Keep nearby records together. A projected query after an edit can
+        // be the first use of several large, deferred trees on the UI thread.
+        // Avoid a full tree per feature set when consecutive records are local.
+        let leaf_size = Self::leaf_size(entries);
+        Self::build_leaves(entries, leaf_size)
+    }
+
+    fn build_leaves<T>(entries: &[Entry3<T>], leaf_size: usize) -> Self {
         use parry3d_f64::bounding_volume::Aabb;
         use parry3d_f64::math::Vector;
         use parry3d_f64::partitioning::{Bvh, BvhBuildStrategy};
 
         if entries.is_empty() {
-            return Self { bvh: Bvh::new() };
+            return Self { bvh: Bvh::new(), leaf_size };
         }
-        let leaves = entries.iter().enumerate().map(|(idx, entry)| {
-            let b = entry.aabb.xyz();
-            (
-                idx,
-                Aabb::new(
-                    Vector::new(b[0], b[1], b[2]),
-                    Vector::new(b[3], b[4], b[5]),
-                ),
-            )
+        let leaves = entries.chunks(leaf_size).enumerate().map(|(idx, chunk)| {
+            let b = Self::extent(chunk);
+            (idx, Aabb::new(
+                Vector::new(b[0], b[1], b[2]),
+                Vector::new(b[3], b[4], b[5]),
+            ))
         });
         Self {
             bvh: Bvh::from_iter(BvhBuildStrategy::Binned, leaves),
+            leaf_size,
+        }
+    }
+
+    fn extent<T>(chunk: &[Entry3<T>]) -> [f64; 6] {
+        let mut b = chunk[0].aabb.0;
+        for entry in &chunk[1..] {
+            let a = entry.aabb.0;
+            for axis in 0..3 {
+                b[axis] = b[axis].min(a[axis]);
+                b[axis + 3] = b[axis + 3].max(a[axis + 3]);
+            }
+        }
+        Bounds3(b).xyz()
+    }
+
+    fn leaf_size<T>(entries: &[Entry3<T>]) -> usize {
+        const GROUP: usize = 32;
+        if entries.len() < 4096 {
+            return 1;
+        }
+        // Sample the spread of consecutive groups. Scattered input would
+        // force a scan of most leaves on each move, so keep individual leaves.
+        let mut sample = Vec::with_capacity(64);
+        for i in 0..64 {
+            let start = i * (entries.len() / GROUP) / 64 * GROUP;
+            sample.push(Entry3::new(Self::extent(&entries[start..start + GROUP]), ()));
+        }
+        let bounds = Self::extent(&sample);
+        let span = |b: [f64; 6]| (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]);
+        let limit = span(bounds) * 0.25;
+        if sample.iter().filter(|e| span(e.aabb.xyz()) <= limit).count() >= 48 {
+            GROUP
+        } else {
+            1
         }
     }
 
@@ -176,8 +217,14 @@ impl SpatialBvh3 {
                 return TraversalAction::Prune;
             }
             if let Some(leaf_id) = node.leaf_data() {
-                if let Some(entry) = entries.get(leaf_id as usize) {
-                    entry_indices.push(entry.value);
+                let start = leaf_id as usize * self.leaf_size;
+                for entry in &entries[start..(start + self.leaf_size).min(entries.len())] {
+                    let b = entry.aabb.xyz();
+                    if self.leaf_size == 1 || frustum.aabb_intersects(
+                        [b[0], b[1], b[2]], [b[3], b[4], b[5]],
+                    ) {
+                        entry_indices.push(entry.value);
+                    }
                 }
             }
             TraversalAction::Continue
@@ -597,7 +644,7 @@ impl<T: Copy + Ord + Sync> SpatialSet<T> {
                 (grid.cell_offsets.capacity() + grid.cell_entries.capacity()) * 4
                     + grid.oversized.ids.capacity() * 96
             })
-            + self.xyz.get().map_or(0, |_| self.entries.len() * 128)
+            + self.xyz.get().map_or(0, |tree| self.entries.len().div_ceil(tree.leaf_size) * 128)
     }
 
     fn query_xy(&self, aabb: [f64; 4]) -> Vec<T> {
@@ -634,7 +681,17 @@ impl<T: Copy + Ord + Sync> SpatialSet<T> {
         bounds: Rectangle,
     ) -> Vec<T> {
         self.xyz
-            .get_or_init(|| SpatialBvh3::build(&self.entries))
+            .get_or_init(|| {
+                let start = crate::perf::enabled().then(iced::time::Instant::now);
+                let tree = SpatialBvh3::build(&self.entries);
+                if let Some(start) = start {
+                    crate::perf_record!(
+                        "[perf] projected-index entries={} leaf_size={} elapsed={:.2}ms",
+                        self.entries.len(), tree.leaf_size, start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                tree
+            })
             .query_screen(&self.entries, screen_rect, view_rot, eye, bounds)
     }
 }
@@ -1187,6 +1244,12 @@ impl InteractionIndex {
         }
     }
 
+    pub(in crate::scene) fn snap_xy_ready(&self) -> bool {
+        self.snap_points.xy.get().is_some()
+            && self.key_vertices.xy.get().is_some()
+            && self.key_segments.xy.get().is_some()
+    }
+
     /// Run on the existing interaction-index worker before publishing a
     /// flat view's index. Otherwise the first snap after a pick builds all
     /// three feature grids synchronously on the UI thread.
@@ -1200,6 +1263,29 @@ impl InteractionIndex {
         if let Some(started) = started {
             crate::perf_record!(
                 "[perf] prepare-snap-xy {:.1}ms",
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+    }
+
+    /// A projected snap uses both the picking trees and feature trees.
+    /// Finish them on the worker before exposing this snapshot to an overlay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_snap_screen(&self) {
+        let started = crate::perf::enabled().then(std::time::Instant::now);
+        crate::par::join(
+            || self.prepare_screen(),
+            || crate::par::join(
+                || self.snap_points.prepare_screen(),
+                || crate::par::join(
+                    || self.key_vertices.prepare_screen(),
+                    || self.key_segments.prepare_screen(),
+                ),
+            ),
+        );
+        if let Some(started) = started {
+            crate::perf_record!(
+                "[perf] prepare-snap-screen {:.1}ms",
                 started.elapsed().as_secs_f64() * 1000.0,
             );
         }
@@ -3234,6 +3320,88 @@ mod spatial_bvh2_tests {
 mod area_query_tests {
     use super::*;
     use iced::{Point, Rectangle};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn projected_command_prepares_the_query_selected_by_the_actual_matrix() {
+        use crate::scene::Scene;
+        let mut view = Mat4::IDENTITY;
+        assert!(Scene::uses_xy_index(view));
+        // A near-plan camera can be below the navigation tilt threshold
+        // while its projected Z component still requires a screen query.
+        view.z_axis.y = 2.0e-8;
+        assert!(!Scene::uses_xy_index(view));
+        let index = InteractionIndex::build(&sample());
+        assert!(!index.snap_points.screen_ready());
+        index.prepare_snap_screen();
+        assert!(index.screen_ready());
+        assert!(index.snap_points.screen_ready());
+        assert!(index.key_vertices.screen_ready());
+        assert!(index.key_segments.screen_ready());
+        assert!(!index.snap_xy_ready());
+    }
+
+    fn dense_plan(count: usize) -> Vec<Entry3<usize>> {
+        (0..count).map(|i| {
+            let x = (i % 500) as f64 * 0.34;
+            let y = (i / 500) as f64 * 0.34;
+            let z = (i % 13) as f64 * 0.1;
+            Entry3::new([x, y, z, x + 0.255, y + 0.238, z], i / 2)
+        }).collect()
+    }
+
+    #[test]
+    fn grouped_projection_matches_single_leaves_even_at_chunk_edges() {
+        let mut entries = dense_plan(10_007);
+        let grouped = SpatialBvh3::build(&entries);
+        assert_eq!(grouped.leaf_size, 32);
+        let original = SpatialBvh3::build_leaves(&entries, 1);
+        let bounds = Rectangle { x: 0., y: 0., width: 800., height: 600. };
+        for matrix in [
+            Mat4::IDENTITY,
+            Mat4::from_rotation_x(0.27),
+            Mat4::from_cols(glam::Vec4::X, glam::Vec4::Y, -glam::Vec4::W, glam::Vec4::Z),
+        ] {
+            for i in [0, 31, 32, 63, 64, 499, 500, 9984, 10006] {
+                let p = entries[i].aabb.xyz();
+                let eye = DVec3::new(p[0], p[1], p[2] + 3.);
+                for rect in [[399., 299., 401., 301.], [0., 0., 800., 600.]] {
+                    let query = |tree: &SpatialBvh3| tree.query_screen(&entries, rect, matrix, eye, bounds);
+                    assert_eq!(query(&grouped), query(&original));
+                }
+            }
+        }
+        for chunk in entries.chunks_mut(32) {
+            chunk[0] = Entry3::new([1e6; 6], 10_008);
+        }
+        assert_eq!(SpatialBvh3::leaf_size(&entries), 1);
+    }
+
+    #[test]
+    #[ignore = "manual large-plan first projected query timing"]
+    fn first_projected_query_on_large_plan() {
+        let entries = dense_plan(217_000);
+        let bounds = Rectangle { x: 0., y: 0., width: 1024., height: 768. };
+        let mut hits = None;
+        for size in [1, SpatialBvh3::leaf_size(&entries)] {
+            let start = std::time::Instant::now();
+            let tree = SpatialBvh3::build_leaves(&entries, size);
+            let query = || tree.query_screen(&entries, [502., 374., 522., 394.],
+                Mat4::from_rotation_x(1e-6), DVec3::new(41., 42., 30.), bounds);
+            let result = query();
+            let cold = start.elapsed();
+            assert!(!result.is_empty());
+            if let Some(expected) = &hits {
+                assert_eq!(&result, expected);
+            }
+            hits = Some(result);
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(query());
+            }
+            eprintln!("leaf={size} first={cold:?} repeat={:?}", start.elapsed() / 100);
+        }
+    }
 
     fn wire(name: &str, pts: Vec<[f32; 3]>, aabb: [f32; 4]) -> WireModel {
         let mut w = WireModel::solid(name.to_string(), pts, [1.0; 4], false);

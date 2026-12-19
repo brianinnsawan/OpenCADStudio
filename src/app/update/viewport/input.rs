@@ -678,9 +678,12 @@ impl OpenCADStudio {
             .viewport_edit_frame(canvas_sz)
             .map(|(cam, _)| cam);
         let (view_rot, eye, all_wires) = self.pick_view(i, &edit_cam, bounds);
-        if let Some(task) =
-            self.prepare_interaction_index_task(i, Arc::clone(&all_wires), bounds.height)
-        {
+        if let Some(task) = self.prepare_interaction_index_task(
+            i,
+            Arc::clone(&all_wires),
+            bounds.height,
+            crate::scene::Scene::uses_xy_index(view_rot),
+        ) {
             // Keep the dwell armed. While the index is pending later timer
             // ticks return immediately; once installed, the next tick performs
             // the exact pick at the latest cursor position.
@@ -1029,6 +1032,7 @@ impl OpenCADStudio {
         i: usize,
         wires: Arc<Vec<crate::scene::WireModel>>,
         screen_height_px: f32,
+        use_xy: bool,
     ) -> Option<Task<Message>> {
         let (epoch, source) = self.tabs[i]
             .scene
@@ -1050,6 +1054,7 @@ impl OpenCADStudio {
                     source,
                     Arc::downgrade(&wires),
                     screen_height_px,
+                    use_xy,
                 ));
             }
             return Some(Task::none());
@@ -1065,8 +1070,7 @@ impl OpenCADStudio {
         let projected = self.tabs[i].scene.interaction_may_need_projection();
         // Hover alone should not allocate the additional snap feature grids.
         #[cfg(not(target_arch = "wasm32"))]
-        let prepare_snap_xy = !projected
-            && self.tabs[i].active_cmd.is_some()
+        let prepare_snaps = self.tabs[i].active_cmd.is_some()
             && self.snapper.is_active();
         Some(Task::perform(
             async move {
@@ -1075,10 +1079,17 @@ impl OpenCADStudio {
                     crate::scene::pick::interaction_index::InteractionIndex::build(&wires),
                 );
                 #[cfg(not(target_arch = "wasm32"))]
-                if projected {
-                    index.prepare_screen_in_background();
-                } else if prepare_snap_xy {
-                    index.prepare_snap_xy();
+                {
+                    if prepare_snaps && !use_xy {
+                        index.prepare_snap_screen();
+                    } else {
+                        if projected {
+                            index.prepare_screen_in_background();
+                        }
+                        if prepare_snaps {
+                            index.prepare_snap_xy();
+                        }
+                    }
                 }
                 Message::Background(BackgroundMsg::InteractionIndexReady {
                     document_generation,

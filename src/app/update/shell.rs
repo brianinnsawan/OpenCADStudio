@@ -1467,6 +1467,7 @@ impl OpenCADStudio {
                     queued_source,
                     queued_wires,
                     screen_height,
+                    use_xy,
                 )) = self.interaction_index.queued_interaction_indices.pop_front()
                 {
                     let Some(i) = self.tabs.iter().position(|tab| tab.id == queued_tab) else {
@@ -1480,7 +1481,7 @@ impl OpenCADStudio {
                     let Some(wires) = queued_wires.upgrade() else {
                         continue;
                     };
-                    if let Some(task) = self.prepare_interaction_index_task(i, wires, screen_height)
+                    if let Some(task) = self.prepare_interaction_index_task(i, wires, screen_height, use_xy)
                     {
                         return task;
                     }

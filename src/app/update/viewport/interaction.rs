@@ -521,9 +521,14 @@ impl OpenCADStudio {
             .scene
             .viewport_edit_frame(canvas_sz)
             .map(|(cam, _)| cam);
-        let (_, _, wires) = self.pick_view(i, &edit_cam, bounds);
-        self.prepare_interaction_index_task(i, wires, bounds.height)
-            .unwrap_or_else(Task::none)
+        let (view, _, wires) = self.pick_view(i, &edit_cam, bounds);
+        self.prepare_interaction_index_task(
+            i,
+            wires,
+            bounds.height,
+            crate::scene::Scene::uses_xy_index(view),
+        )
+        .unwrap_or_else(Task::none)
     }
 
     pub(in crate::app) fn set_selection_cycling(&mut self, mode: i16) {
