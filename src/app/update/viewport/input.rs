@@ -1063,6 +1063,11 @@ impl OpenCADStudio {
         let model_space = self.tabs[i].scene.interaction_base_space_for(&wires);
         #[cfg(not(target_arch = "wasm32"))]
         let projected = self.tabs[i].scene.interaction_may_need_projection();
+        // Hover alone should not allocate the additional snap feature grids.
+        #[cfg(not(target_arch = "wasm32"))]
+        let prepare_snap_xy = !projected
+            && self.tabs[i].active_cmd.is_some()
+            && self.snapper.is_active();
         Some(Task::perform(
             async move {
                 let started = iced::time::Instant::now();
@@ -1072,6 +1077,8 @@ impl OpenCADStudio {
                 #[cfg(not(target_arch = "wasm32"))]
                 if projected {
                     index.prepare_screen_in_background();
+                } else if prepare_snap_xy {
+                    index.prepare_snap_xy();
                 }
                 Message::Background(BackgroundMsg::InteractionIndexReady {
                     document_generation,

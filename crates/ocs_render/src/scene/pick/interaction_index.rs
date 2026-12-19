@@ -1187,6 +1187,24 @@ impl InteractionIndex {
         }
     }
 
+    /// Run on the existing interaction-index worker before publishing a
+    /// flat view's index. Otherwise the first snap after a pick builds all
+    /// three feature grids synchronously on the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_snap_xy(&self) {
+        let started = crate::perf::enabled().then(std::time::Instant::now);
+        crate::par::join(
+            || self.snap_points.xy_grid(),
+            || crate::par::join(|| self.key_vertices.xy_grid(), || self.key_segments.xy_grid()),
+        );
+        if let Some(started) = started {
+            crate::perf_record!(
+                "[perf] prepare-snap-xy {:.1}ms",
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prepare_screen_in_background(self: &Arc<Self>) {
         use std::sync::atomic::Ordering;
@@ -3412,6 +3430,41 @@ mod area_query_tests {
             remapped.source_wire(0).map(|wire| wire.name.as_str()),
             Some("9")
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn preparing_flat_snaps_preserves_queries_and_leaves_projected_trees_lazy() {
+        use crate::scene::model::wire_model::SnapHint;
+
+        let mut features = sample();
+        features[0].snap_pts = vec![(glam::DVec3::ZERO, SnapHint::Node)];
+        features[0].key_vertices = vec![[-0.5, -0.5, 0.0], [0.5, 0.5, 0.0]];
+        let wires = Arc::new(features);
+        let lazy = InteractionIndex::build(&wires);
+        let prepared = InteractionIndex::build(&wires);
+        assert!(prepared.snap_points.xy.get().is_none());
+        prepared.prepare_snap_xy();
+        assert!(prepared.snap_points.xy.get().is_some());
+        assert!(prepared.key_vertices.xy.get().is_some());
+        assert!(prepared.key_segments.xy.get().is_some());
+        assert!(!prepared.snap_points.screen_ready());
+        assert!(!prepared.key_vertices.screen_ready());
+        assert!(!prepared.key_segments.screen_ready());
+        for area in [[-0.6, -0.6, 0.6, 0.6], [5.0, 5.0, 6.0, 6.0]] {
+            for category in [SnapQueryCategory::Full, SnapQueryCategory::DiscretePreview] {
+                let query = |index: &InteractionIndex| {
+                    index.query_snap_xy_with_category(Arc::clone(&wires), area, category)
+                };
+                let actual = query(&prepared);
+                let expected = query(&lazy);
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(actual.snap_points(), expected.snap_points());
+                assert_eq!(actual.key_vertices(), expected.key_vertices());
+                assert_eq!(actual.key_segments(), expected.key_segments());
+                assert_eq!(actual.segments(), expected.segments());
+            }
+        }
     }
 
     #[test]
