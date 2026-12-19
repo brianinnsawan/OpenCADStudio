@@ -1,0 +1,64 @@
+name: Check Windows x64 Xref commands
+on:
+  push:
+    branches: [codex/windows-command-check]
+    paths: [.github/workflows/check-windows-commands.yml]
+permissions:
+  contents: read
+  actions: read
+env:
+  BUILD_ID: '50482985068'
+  BUILD_SHA: a19cf589569b542aa074bccceb6ac6c3f8aa3988
+jobs:
+  wait:
+    if: github.repository == 'brianinnsawan/OpenCADStudio'
+    runs-on: ubuntu-latest
+    timeout-minutes: 185
+    steps:
+      - name: Wait for the portable executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..90}; do
+            data=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID/artifacts")
+            if jq -e '.artifacts | any(.name=="OpenCADStudio-windows-x86_64" and .expired==false)' <<<"$data"; then
+              exit 0
+            fi
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID/jobs" --jq '.jobs[] | select(.name|startswith("windows / build-windows (x86_64,")) | .conclusion')
+            case "$state" in failure|cancelled|timed_out) echo "Windows build $state"; exit 1 ;; esac
+            sleep 120
+          done
+          exit 1
+  check:
+    needs: wait
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: perf/commands
+      - name: Fetch portable package from the pinned commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = gh run view $env:BUILD_ID --repo $env:GITHUB_REPOSITORY --json headSha --jq .headSha
+          if ($sha -ne $env:BUILD_SHA) { throw "Unexpected build commit" }
+          gh run download $env:BUILD_ID --repo $env:GITHUB_REPOSITORY -n OpenCADStudio-windows-x86_64 -D package
+      - name: Generate disposable drawings and check the running editor
+        run: |
+          $exe = (Resolve-Path package/target/release/OpenCADStudio.exe).Path
+          python -m pip install --only-binary=:all: ezdxf==1.4.5
+          python perf/commands/fixture.py drawings
+          foreach ($name in 'floor','normal') {
+            $proc = Start-Process -FilePath $exe -ArgumentList "--export drawings/$name.dxf drawings/$name.dwg" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Drawing export failed" }
+          }
+          python perf/commands/benchmark.py $exe drawings results 4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-x64-command-timings
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
