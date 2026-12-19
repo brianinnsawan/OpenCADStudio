@@ -5,11 +5,15 @@ on:
     types: [published]
   workflow_call:
     inputs:
+      # Empty tag/commit: build the calling commit and keep the results as
+      # workflow artifacts (used by fork-builds.yml).
       tag:
-        required: true
+        required: false
+        default: ''
         type: string
       commit:
-        required: true
+        required: false
+        default: ''
         type: string
       target:
         default: all
@@ -292,7 +296,7 @@ jobs:
           release: edge
 
   build-windows:
-    if: (github.event_name == 'release' || inputs.tag != '' || inputs.target == 'all') && inputs.target != 'macos' && inputs.target != 'android'
+    if: (github.event_name == 'release' || inputs.tag != '' || inputs.target == 'all' || inputs.target == 'windows') && inputs.target != 'macos' && inputs.target != 'android'
     # ARM64 is cross-built on the x64 runner, which carries the MSVC ARM64
     # tools, clang and WiX.
     strategy:
@@ -564,6 +568,16 @@ jobs:
         shell: pwsh
         run: |
           "MSI left unsigned - no signing credentials configured." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload Windows build as workflow artifact
+        if: env.RELEASE_TAG == ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OpenCADStudio-windows-${{ matrix.arch }}
+          path: |
+            target/release/OpenCADStudio.exe
+            OpenCADStudio.msi
+          if-no-files-found: error
 
       - name: Upload artifacts to release
         if: env.RELEASE_TAG != ''

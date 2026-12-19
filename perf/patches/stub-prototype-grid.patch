@@ -1,0 +1,200 @@
+diff --git a/crates/ocs_model/src/display/instance_model.rs b/crates/ocs_model/src/display/instance_model.rs
+index d4c168a2e..a212e1e94 100644
+--- a/crates/ocs_model/src/display/instance_model.rs
++++ b/crates/ocs_model/src/display/instance_model.rs
+@@ -369,7 +369,29 @@ fn expand_stub_near_recursive(
+         }
+         return;
+     }
+-    for child in stub.prototype.iter() {
++    // A large prototype (a whole xref drawn several times at one scale)
++    // used to be walked child by child for every copy the aperture touched:
++    // ~160k box tests per copy on each pointer move, however few wires were
++    // near. Its grid hands over only the children in the query's cells, in
++    // their original order.
++    let near_children = near.filter(|query| query.iter().all(|v| v.is_finite())).and_then(|query| {
++        let grid = prototype_grid(&stub.prototype)?;
++        Some(grid.query([
++            query[0] - offset[0],
++            query[1] - offset[1],
++            query[2] - offset[0],
++            query[3] - offset[1],
++        ]))
++    });
++    let children: Box<dyn Iterator<Item = &WireModel>> = match &near_children {
++        Some(indices) => Box::new(
++            indices
++                .iter()
++                .filter_map(|&index| stub.prototype.get(index as usize)),
++        ),
++        None => Box::new(stub.prototype.iter()),
++    };
++    for child in children {
+         if let Some(query) = near {
+             let [x0, y0, x1, y1] = child.aabb.map(f64::from);
+             if x0.is_finite()
+@@ -396,6 +418,164 @@ fn expand_stub_near_recursive(
+     }
+ }
+ 
++/// Prototypes with fewer children are walked directly: a grid would not pay.
++const PROTOTYPE_GRID_MIN_CHILDREN: usize = 256;
++/// A child spanning more cells than this is kept on a list every query visits.
++const PROTOTYPE_GRID_MAX_SPAN: usize = 64;
++/// Prototype grids remembered at once (by prototype identity).
++const PROTOTYPE_GRID_CACHE: usize = 256;
++
++/// A uniform XY grid over one prototype's children, in the prototype's own
++/// coordinates, so a near query reads only the children in the cells it
++/// overlaps. Children with no finite box, and very long ones, are always
++/// returned; the caller still applies its exact box test.
++struct PrototypeGrid {
++    origin: [f64; 2],
++    inv_cell: [f64; 2],
++    dims: [usize; 2],
++    /// CSR offsets into `items`, one per cell plus one.
++    cell_start: Vec<u32>,
++    items: Vec<u32>,
++    always: Vec<u32>,
++}
++
++impl PrototypeGrid {
++    fn build(children: &[WireModel]) -> Self {
++        let finite = |aabb: [f32; 4]| aabb.iter().all(|v| v.is_finite()) && aabb[0] <= aabb[2] && aabb[1] <= aabb[3];
++        let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
++        for child in children {
++            if finite(child.aabb) {
++                let [x0, y0, x1, y1] = child.aabb.map(f64::from);
++                bounds = [bounds[0].min(x0), bounds[1].min(y0), bounds[2].max(x1), bounds[3].max(y1)];
++            }
++        }
++        let width = (bounds[2] - bounds[0]).max(f64::MIN_POSITIVE);
++        let height = (bounds[3] - bounds[1]).max(f64::MIN_POSITIVE);
++        // About four children per cell, shaped like the prototype's box.
++        let cells = (children.len() / 4).clamp(1, 1 << 20) as f64;
++        let aspect = (width / height).clamp(1e-3, 1e3);
++        let nx = (cells * aspect).sqrt().ceil().clamp(1.0, 2048.0) as usize;
++        let ny = (cells / nx as f64).ceil().clamp(1.0, 2048.0) as usize;
++        let mut grid = Self {
++            origin: [bounds[0], bounds[1]],
++            inv_cell: [nx as f64 / width, ny as f64 / height],
++            dims: [nx, ny],
++            cell_start: vec![0; nx * ny + 1],
++            items: Vec::new(),
++            always: Vec::new(),
++        };
++        if !bounds[0].is_finite() {
++            grid.always = (0..children.len() as u32).collect();
++            return grid;
++        }
++        let mut placed: Vec<(u32, [usize; 4])> = Vec::with_capacity(children.len());
++        for (index, child) in children.iter().enumerate() {
++            if !finite(child.aabb) {
++                grid.always.push(index as u32);
++                continue;
++            }
++            let span = grid.cell_span(child.aabb.map(f64::from));
++            if (span[2] - span[0] + 1) * (span[3] - span[1] + 1) > PROTOTYPE_GRID_MAX_SPAN {
++                grid.always.push(index as u32);
++                continue;
++            }
++            for cy in span[1]..=span[3] {
++                for cx in span[0]..=span[2] {
++                    grid.cell_start[cy * nx + cx + 1] += 1;
++                }
++            }
++            placed.push((index as u32, span));
++        }
++        for cell in 1..grid.cell_start.len() {
++            grid.cell_start[cell] += grid.cell_start[cell - 1];
++        }
++        let mut fill = grid.cell_start.clone();
++        grid.items = vec![0; *grid.cell_start.last().unwrap_or(&0) as usize];
++        for (index, span) in placed {
++            for cy in span[1]..=span[3] {
++                for cx in span[0]..=span[2] {
++                    let cell = cy * nx + cx;
++                    grid.items[fill[cell] as usize] = index;
++                    fill[cell] += 1;
++                }
++            }
++        }
++        grid
++    }
++
++    /// The cells `[x0, y0, x1, y1]` covers, clamped into the grid.
++    fn cell_span(&self, aabb: [f64; 4]) -> [usize; 4] {
++        let cell = |value: f64, axis: usize| -> usize {
++            let at = ((value - self.origin[axis]) * self.inv_cell[axis]).floor();
++            if at.is_nan() || at < 0.0 {
++                0
++            } else {
++                (at as usize).min(self.dims[axis] - 1)
++            }
++        };
++        [cell(aabb[0], 0), cell(aabb[1], 1), cell(aabb[2], 0), cell(aabb[3], 1)]
++    }
++
++    /// Indices of the children that may meet the finite box `query`,
++    /// ascending (the prototype's own order), each once.
++    fn query(&self, query: [f64; 4]) -> Vec<u32> {
++        let mut out = self.always.clone();
++        let far = self.origin[0] + self.dims[0] as f64 / self.inv_cell[0];
++        let top = self.origin[1] + self.dims[1] as f64 / self.inv_cell[1];
++        if query[2] < self.origin[0] || query[0] > far || query[3] < self.origin[1] || query[1] > top {
++            out.sort_unstable();
++            return out;
++        }
++        let span = self.cell_span(query);
++        for cy in span[1]..=span[3] {
++            for cx in span[0]..=span[2] {
++                out.extend_from_slice(self.cell_items(cy * self.dims[0] + cx));
++            }
++        }
++        out.sort_unstable();
++        out.dedup();
++        out
++    }
++
++    fn cell_items(&self, cell: usize) -> &[u32] {
++        &self.items[self.cell_start[cell] as usize..self.cell_start[cell + 1] as usize]
++    }
++}
++
++type PrototypeGridCache = rustc_hash::FxHashMap<
++    usize,
++    (std::sync::Weak<Vec<WireModel>>, Arc<PrototypeGrid>),
++>;
++
++/// The grid of a large prototype, built on first use and kept while the
++/// prototype lives. `None` for a small one.
++fn prototype_grid(prototype: &Arc<Vec<WireModel>>) -> Option<Arc<PrototypeGrid>> {
++    if prototype.len() < PROTOTYPE_GRID_MIN_CHILDREN {
++        return None;
++    }
++    static GRIDS: std::sync::OnceLock<std::sync::Mutex<PrototypeGridCache>> =
++        std::sync::OnceLock::new();
++    let key = Arc::as_ptr(prototype) as usize;
++    let mut grids = GRIDS
++        .get_or_init(Default::default)
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner());
++    if let Some((weak, grid)) = grids.get(&key) {
++        if weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, prototype)) {
++            return Some(Arc::clone(grid));
++        }
++    }
++    if grids.len() >= PROTOTYPE_GRID_CACHE {
++        grids.retain(|_, (weak, _)| weak.strong_count() > 0);
++        if grids.len() >= PROTOTYPE_GRID_CACHE {
++            grids.clear();
++        }
++    }
++    let grid = Arc::new(PrototypeGrid::build(prototype));
++    grids.insert(key, (Arc::downgrade(prototype), Arc::clone(&grid)));
++    Some(grid)
++}
++
+ /// Shift a block-local draw depth by `delta`, through a stub as well.
+ pub fn shift_depth(wire: &mut WireModel, delta: f32) {
+     if wire.style.is_none() {

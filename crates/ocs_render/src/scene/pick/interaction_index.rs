@@ -188,6 +188,54 @@ impl SpatialBvh3 {
     }
 }
 
+/// Entries at least this many before the grid looks for far-off outliers.
+const ROBUST_MIN_ENTRIES: usize = 1024;
+/// Share of entry centres, at each end of each axis, treated as outliers.
+const ROBUST_TAIL_DIVISOR: usize = 200;
+
+/// The box holding all but the farthest entry centres on each side, when the
+/// full box is at least four times wider or taller than it; `None` when the
+/// entries are spread evenly enough to grid over their full extent.
+fn robust_bounds<T>(
+    entries: &[Entry3<T>],
+    full_min: [f64; 2],
+    full_max: [f64; 2],
+) -> Option<([f64; 2], [f64; 2])> {
+    if entries.len() < ROBUST_MIN_ENTRIES {
+        return None;
+    }
+    let tail = entries.len() / ROBUST_TAIL_DIVISOR;
+    let mut bounds = [[0.0f64; 2]; 2];
+    for axis in 0..2 {
+        let mut centres: Vec<f64> = entries
+            .iter()
+            .map(|entry| {
+                let aabb = entry_aabb2(entry);
+                (aabb[axis] + aabb[axis + 2]) * 0.5
+            })
+            .filter(|value| value.is_finite())
+            .collect();
+        if centres.len() < ROBUST_MIN_ENTRIES {
+            return None;
+        }
+        let last = centres.len() - 1;
+        let lo = *centres.select_nth_unstable_by(tail, f64::total_cmp).1;
+        let hi = *centres.select_nth_unstable_by(last - tail, f64::total_cmp).1;
+        bounds[axis] = [lo, hi];
+    }
+    let span = |axis: usize| (bounds[axis][1] - bounds[axis][0]).max(1e-9);
+    let wide = (full_max[0] - full_min[0]) > 4.0 * span(0) || (full_max[1] - full_min[1]) > 4.0 * span(1);
+    if !wide {
+        return None;
+    }
+    // A margin so entries straddling the edge of the core stay in the grid.
+    let pad = [span(0) * 0.05, span(1) * 0.05];
+    Some((
+        [bounds[0][0] - pad[0], bounds[1][0] - pad[1]],
+        [bounds[0][1] + pad[0], bounds[1][1] + pad[1]],
+    ))
+}
+
 struct SpatialGrid {
     min: [f64; 2],
     cell: f64,
@@ -221,6 +269,18 @@ impl SpatialGrid {
             max[0] = max[0].max(aabb[2]);
             max[1] = max[1].max(aabb[3]);
         }
+        // A few objects far from the rest (a stray point or line millions of
+        // units away is common in real drawings) used to stretch the grid
+        // so far that the drawing itself fell into a handful of cells, and a
+        // cursor-sized query read most of the index on every pointer move.
+        // Lay the grid over where the entries really are; those outside it
+        // go to the oversized tree, which every query also reads.
+        let robust = robust_bounds(entries, min, max);
+        let (min, max) = robust.unwrap_or((min, max));
+        let outside = |aabb: [f64; 4]| {
+            robust.is_some()
+                && (aabb[0] < min[0] || aabb[1] < min[1] || aabb[2] > max[0] || aabb[3] > max[1])
+        };
         let ext_x = (max[0] - min[0]).max(1e-9);
         let ext_y = (max[1] - min[1]).max(1e-9);
         let target_cells = ((entries.len() / TARGET_ENTRIES_PER_CELL).max(1)) as f64;
@@ -255,7 +315,7 @@ impl SpatialGrid {
                     let r0 = row_of(aabb[1]);
                     let r1 = row_of(aabb[3]);
                     let span = (c1 - c0 + 1) as u64 * (r1 - r0 + 1) as u64;
-                    if span > MAX_SPAN_CELLS {
+                    if span > MAX_SPAN_CELLS || outside(aabb) {
                         return Some(idx as u32);
                     }
                     for row in r0..=r1 {
@@ -286,7 +346,7 @@ impl SpatialGrid {
                 let r0 = row_of(aabb[1]);
                 let r1 = row_of(aabb[3]);
                 let span = (c1 - c0 + 1) as u64 * (r1 - r0 + 1) as u64;
-                if span > MAX_SPAN_CELLS {
+                if span > MAX_SPAN_CELLS || outside(aabb) {
                     oversized.push(idx as u32);
                     continue;
                 }
@@ -333,7 +393,7 @@ impl SpatialGrid {
                 let r0 = row_of(aabb[1]);
                 let r1 = row_of(aabb[3]);
                 let span = (c1 - c0 + 1) as u64 * (r1 - r0 + 1) as u64;
-                if span > MAX_SPAN_CELLS {
+                if span > MAX_SPAN_CELLS || outside(aabb) {
                     return;
                 }
                 for row in r0..=r1 {
@@ -358,7 +418,7 @@ impl SpatialGrid {
                 let r0 = row_of(aabb[1]);
                 let r1 = row_of(aabb[3]);
                 let span = (c1 - c0 + 1) as u64 * (r1 - r0 + 1) as u64;
-                if span > MAX_SPAN_CELLS {
+                if span > MAX_SPAN_CELLS || outside(aabb) {
                     continue;
                 }
                 for row in r0..=r1 {

@@ -2409,6 +2409,7 @@ impl Pipeline {
             cached_mesh_source: None,
             cached_face3d_source: None,
             cached_face3d_depth_source: None,
+            cached_face3d_depth_fingerprint: None,
             cached_fill_mode: false,
             cached_epoch: (u64::MAX, u64::MAX, u64::MAX),
             cached_wire_id: u64::MAX,

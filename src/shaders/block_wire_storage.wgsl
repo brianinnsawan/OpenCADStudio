@@ -305,11 +305,51 @@ fn pulled_to_front(clip: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(clip.xy, clip.z - pull * clip.w, clip.w);
 }
 
+// Level of detail for lines drawn smaller than a pixel. Zoomed out, a large
+// drawing holds millions of segments that each cover a fraction of a pixel,
+// and shading them all took the GPU hundreds of milliseconds a frame (macOS
+// then stopped the work as hung). Of every `keep` such segments one is drawn,
+// `keep` being the power of two that still leaves the drawn ones no more than
+// a pixel apart, so a curve stays closed: each reaches half a pixel or more
+// past its ends. The choice depends on the zoom alone, so a pan never
+// flickers, and the segment that opens a line is always drawn: a line too
+// small to see still leaves its pixel.
+const LOD_MAX_KEEP: f32 = 32.0;
+fn lod_drop(index: u32, opens_line: bool, delta: vec3<f32>) -> bool {
+    let perspective = vec3<f32>(u.view_rot[0].w, u.view_rot[1].w, u.view_rot[2].w);
+    if opens_line || any(perspective != vec3<f32>(0.0)) {
+        return false;
+    }
+    let across = (u.view_rot * vec4<f32>(delta, 0.0)).xy * u.viewport_size * 0.5;
+    let pixels = length(across);
+    // Written so that a NaN length keeps the segment.
+    if !(pixels <= 0.5) {
+        return false;
+    }
+    let keep = u32(exp2(floor(log2(min(1.0 / max(pixels, 1e-6), LOD_MAX_KEEP)) + 1e-3)));
+    return index % keep != 0u;
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32, in: VertexIn) -> VertexOut {
-    var raw_depth = vec2<f32>(0.0, 1.0);
     let corner = vertex_index % 6u;
     let seg = segments[vertex_index / 6u];
+    let delta = vec3<f32>(seg.pos_b_x - seg.pos_a_x, seg.pos_b_y - seg.pos_a_y, seg.pos_b_z - seg.pos_a_z)
+        + vec3<f32>(
+            seg.pos_b_low_x - seg.pos_a_low_x,
+            seg.pos_b_low_y - seg.pos_a_low_y,
+            seg.pos_b_low_z - seg.pos_a_low_z,
+        );
+    // Bands wider than a pixel and markers sized by the screen draw in full.
+    if wire_const.world_half_width <= 0.5 * u.world_per_pixel
+        && wire_const.marker_normal_scale.w <= 0.0
+        && lod_drop(vertex_index / 6u, seg.distance_a == 0.0, turned(in, delta)) {
+        var gone: VertexOut;
+        gone.clip_pos = vec4<f32>(0.0, 0.0, -2.0, 1.0);
+        gone.pattern_length = -1.0;
+        return gone;
+    }
+    var raw_depth = vec2<f32>(0.0, 1.0);
     let order = in.depth.x + seg.rank * in.depth.y;
     let seg_pos_a = vec3<f32>(seg.pos_a_x, seg.pos_a_y, seg.pos_a_z);
     let seg_pos_a_low = vec3<f32>(seg.pos_a_low_x, seg.pos_a_low_y, seg.pos_a_low_z);

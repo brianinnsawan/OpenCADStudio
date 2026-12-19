@@ -603,6 +603,10 @@ pub struct Pipeline {
     pub cached_mesh_source: Option<std::sync::Arc<Vec<MeshLodSet>>>,
     pub cached_face3d_source: Option<std::sync::Arc<Vec<WireModel>>>,
     pub cached_face3d_depth_source: Option<std::sync::Weak<rustc_hash::FxHashMap<u64, [f32; 2]>>>,
+    /// Draw depths of the wires the face/fill buffers were last built from
+    /// (see [`face3d_gpu::fill_depth_fingerprint`]): a new depth map that
+    /// leaves every filled wire's depth alone needs no rebuild.
+    pub cached_face3d_depth_fingerprint: Option<u64>,
     pub cached_fill_mode: bool,
     /// Last `(geometry_epoch, camera_generation)` value for which GPU buffers
     /// were uploaded. We re-upload when either side changes — pan/zoom bumps
@@ -5090,6 +5094,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
         self.cached_mesh_source = None;
         self.cached_face3d_source = None;
         self.cached_face3d_depth_source = None;
+        self.cached_face3d_depth_fingerprint = None;
         self.wire_cull_key = (u64::MAX, u64::MAX, 0, 0);
         self.wire_cull_view = None;
         self.hatch_lod_key = (usize::MAX, u64::MAX, 0, 0, false);
