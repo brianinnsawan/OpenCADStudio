@@ -7,8 +7,8 @@ permissions:
   contents: read
   actions: read
 env:
-  BUILD_ID: '50482985068'
-  BUILD_SHA: a19cf589569b542aa074bccceb6ac6c3f8aa3988
+  BUILD_ID: '50496290763'
+  BUILD_SHA: 20d65e1153070b8816088db45d553bdb7724ac68
 jobs:
   wait:
     if: github.repository == 'brianinnsawan/OpenCADStudio'
@@ -45,7 +45,7 @@ jobs:
           $sha = gh run view $env:BUILD_ID --repo $env:GITHUB_REPOSITORY --json headSha --jq .headSha
           if ($sha -ne $env:BUILD_SHA) { throw "Unexpected build commit" }
           gh run download $env:BUILD_ID --repo $env:GITHUB_REPOSITORY -n OpenCADStudio-windows-x86_64 -D package
-      - name: Generate disposable drawings and check the running editor
+      - name: Generate disposable drawings
         run: |
           $exe = (Resolve-Path package/target/release/OpenCADStudio.exe).Path
           python -m pip install --only-binary=:all: ezdxf==1.4.5
@@ -54,6 +54,9 @@ jobs:
             $proc = Start-Process -FilePath $exe -ArgumentList "--export drawings/$name.dxf drawings/$name.dwg" -Wait -PassThru
             if ($proc.ExitCode -ne 0) { throw "Drawing export failed" }
           }
+      - name: Exercise COPY after MOVE and Undo
+        run: |
+          $exe = (Resolve-Path package/target/release/OpenCADStudio.exe).Path
           python perf/commands/benchmark.py $exe drawings results 4
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
