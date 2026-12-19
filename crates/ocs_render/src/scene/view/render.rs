@@ -2318,10 +2318,16 @@ retained_contributors={}",
                 // the objects hidden alone, not on the view's scale: views
                 // hiding the same objects draw the one the first of them made.
                 let from_base = hidden_placements_key(arena_content, vp.draw_depth_generation, base.hidden_sig);
+                // A viewport that already owns the exact filtered set can
+                // keep it. Retrying a failed base copy would overwrite its
+                // block buffers even when the frozen layers did not change.
+                let need_hidden = inner.analytic_key != want
+                    && inner.analytic_key != from_base
+                    && crate::scene::pipeline::analytic_patch_enabled();
                 let made = base
                     .hidden
                     .as_ref()
-                    .filter(|_| inner.analytic_key != from_base && crate::scene::pipeline::analytic_patch_enabled())
+                    .filter(|_| need_hidden)
                     .and_then(|_| pipeline.hidden_placements.get(&from_base))
                     .and_then(crate::scene::pipeline::HiddenPlacements::upgrade);
                 if let Some(lists) = made {
@@ -2337,9 +2343,7 @@ retained_contributors={}",
                     inner.analytic_key = from_base;
                     inner.analytic_own = true;
                 }
-                if let Some(hidden) = base.hidden.as_ref().filter(|_| {
-                    inner.analytic_key != from_base && crate::scene::pipeline::analytic_patch_enabled()
-                }) {
+                if let Some(hidden) = base.hidden.as_ref().filter(|_| need_hidden && inner.analytic_key != from_base) {
                     if pipeline.analytic_base.as_ref().is_none_or(|(key, _)| *key != base_want) {
                         if inner.analytic_key != base_want || inner.analytic_own {
                             let partitioned =
