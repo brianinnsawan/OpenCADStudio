@@ -26,6 +26,7 @@ Commits on the branch, oldest first:
 | ci: build Windows and macOS apps for fork branches | Online builds |
 | docs: performance handoff notes and patches | This folder |
 | fix(render): wasm32 build of fill_depth_fingerprint | Fix 3 follow-up |
+| perf: thin out sub-pixel line segments when zoomed out | Fix 4 |
 
 The patch files in `perf/patches/` predate the wasm32 follow-up: `copy-pause-face3d.patch`
 and `all-fixes-v2.patch` use rayon's two-argument `reduce`, which does not compile for the
@@ -79,7 +80,8 @@ them, so there is nothing to apply when you work from the branch.
 | `stub-prototype-grid.patch` | Optional stub-grid change only |
 | `copy-pause-face3d.patch` | Fix 3 only, applies on top of `all-fixes.patch` |
 | `all-fixes.patch` | Fix 1 + Fix 2 + stub grid, on the bare commit |
-| `all-fixes-v2.patch` | Everything above including Fix 3, on the bare commit (use this) |
+| `all-fixes-v2.patch` | Everything above including Fix 3, on the bare commit |
+| `zoom-out-lod.patch` | Fix 4 only, made on the branch at `a969726` (after the wasm32 follow-up) |
 | `findings.md` | Longer write-up of Fixes 1-3 for the upstream developer |
 
 They were written against upstream `49d74892`; `all-fixes-v2.patch` also applies cleanly to
@@ -118,6 +120,30 @@ the hash matches. Two unit tests cover it.
 - Cloud: 520-560 ms per edit to about 12 ms. ERASE no longer uploads either.
 - Reporter's PC: COPY placement 230-400 ms to 31-37 ms; delete one line about 120 ms.
 
+### Fix 4: zoomed out, millions of sub-pixel line segments were drawn every frame
+Files: `src/shaders/wire_indexed.wgsl`, `src/shaders/block_wire_storage.wgsl`,
+`crates/ocs_render/src/scene/pipeline/wire_gpu.rs`. Zoomed far out on the large drawing, about
+2.1M line segments were drawn per frame, most smaller than a pixel. CPU frame prep was under
+1 ms; skipping both line passes took a frame from 271 ms to 34 ms. On an Apple M1 Max this
+stalled the app for seconds, and macOS sometimes killed the GPU work as hung ("CDM Kill
+timeout"). This is the macOS freeze reported earlier.
+The vertex shaders now draw one in 2, 4, 8, 16 or 32 of the segments that are half a pixel or
+shorter, picked so the drawn ones stay within about a pixel of each other. The first segment
+of a line without a dash pattern is always drawn (marked by `distance_a == 0`; later plain
+segments now carry distance 1.0, which only dash patterns read), so small objects stay
+visible. The choice depends on zoom only, so panning does not flicker. Not covered:
+perspective views, bands wider than a pixel, screen-sized markers, and the packed path for
+GPUs without vertex storage buffers. One unit test added.
+- M1 Max, 4x MSAA, median ms per frame while panning (measured on `49d74892` plus Fixes 1-3):
+  view height 300: 68 to 34; 1000: 100 to 51; 2500: 275 to 82.
+- Mixed zoom and pan, three 1-minute runs: 20-24 stalls over 1 s per run before (worst 3.7 s),
+  none after (worst 0.87 s). Stricter pan test: 0 stalls over 1 s in 4 runs after, 2-19 per
+  run before. The full GPU hang did not recur with the fix, but it was intermittent before
+  too, so this is strong evidence rather than proof.
+- Screenshots at five zoom levels: at most 0.06% of pixels changed noticeably.
+- Tests on the branch: filtered `ocs_render` run, 230 passed. Ignored GPU tests on the Mac: the
+  same 3 fail with and without the patch.
+
 ### Optional: stub prototypes get their own grid
 File: `crates/ocs_model/src/display/instance_model.rs`. Caches a grid per large block
 prototype so expanding a block copy near the cursor visits only nearby children. About 1.5x on
@@ -147,10 +173,9 @@ still very slow in use, and that GstarCAD handles the same drawing well.
 - `stub-materialize` and `snap-evaluate` still take 18-33 ms per COPY placement because
   ~28k block children are expanded near the cursor.
 - `view-to-prepare` of 91-95 ms was seen once in an early PC log; not investigated.
-- macOS: the reporter opened the same drawing on a Mac and Open CAD Studio froze
-  (2026-12-19). That is the stock release, not the patched build. No version number,
-  timings or crash log yet. Next: get the version and a `PERF` log or a macOS hang report
-  (Activity Monitor > Sample Process), then check whether it is a hang at load or during use.
+- macOS: the zoomed-out freeze on an M1 Max is addressed by Fix 4. Zoomed-out panning is
+  still 34-82 ms per frame there, and the packed line path and perspective views are not
+  thinned out yet.
 
 ## Machine notes from the reporter's PC
 
@@ -190,6 +215,6 @@ session) exist but are kept private, not in this repository. Ask the reporter if
 1. Done: the fixes are commits on the fork branch above. Not done: a PR to upstream
    (HakanSeven12/OpenCADStudio), which waits for the reporter's go-ahead. The maintainer
    responds fast when given a reproducer.
-2. Get a Mac build from the Actions artifacts and check the macOS freeze with it.
+2. Try the Mac build from the Actions artifacts on the real drawing to confirm Fix 4 in daily use.
 3. Work on the remaining items above, biggest first: multi-object COPY/ERASE rebuilding
    hatches and masks, then the hover walk and pan cost.

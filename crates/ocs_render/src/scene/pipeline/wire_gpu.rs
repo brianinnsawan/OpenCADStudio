@@ -1182,6 +1182,7 @@ fn append_wire_native(
     };
     // A constant-width band reuses the slot for its joint miters.
     let miters = band_miters(wire, marker_normal_scale);
+    let first_instance = instances.len();
     for i in 0..seg_count {
         let a = wire.points[i];
         let b = wire.points[i + 1];
@@ -1190,8 +1191,12 @@ fn append_wire_native(
         }
         let (dist_a, dist_b) = if has_pattern && dists.len() > i + 1 {
             (dists[i], dists[i + 1])
-        } else {
+        } else if instances.len() == first_instance {
             (0.0, 0.0)
+        } else {
+            // Only a dash pattern reads the distances. Without one they tell
+            // the shader which segment opens the line (`lod_drop`).
+            (1.0, 1.0)
         };
         instances.push(WireInstance {
             pos_a: a,
@@ -3230,5 +3235,21 @@ mod grouping_tests {
                 "{count} items over {keys} keys"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod opening_segment_tests {
+    use super::*;
+
+    /// The shaders always draw the segment whose `distance_a` is zero and thin
+    /// out the rest once they are smaller than a pixel.
+    #[test]
+    fn only_the_first_segment_of_a_plain_line_is_marked_as_its_opening() {
+        let points: Vec<[f32; 3]> = (0..5).map(|i| [i as f32, 0.0, 0.0]).collect();
+        let wire = WireModel::solid("1".into(), points, [1.0; 4], false);
+        let (segments, _) = emit_wire_native(&wire, 0, [1.0; 4], 0.0);
+        let opens: Vec<bool> = segments.iter().map(|s| s.distance_a == 0.0).collect();
+        assert_eq!(opens, [true, false, false, false]);
     }
 }
