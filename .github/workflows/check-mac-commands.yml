@@ -10,6 +10,7 @@ on:
         type: choice
         required: true
         options:
+          - '50482985068'
           - '50480795970'
           - '50475590210'
           - '50473842242'
@@ -25,7 +26,7 @@ jobs:
       - name: Wait for the Apple silicon artifact before reserving a Mac
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_ID: ${{ inputs.build || '50480795970' }}
+          BUILD_ID: ${{ inputs.build || '50482985068' }}
         run: |
           for attempt in {1..65}; do
             data=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID/artifacts")
@@ -50,10 +51,11 @@ jobs:
       - name: Fetch the existing fork build
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_ID: ${{ inputs.build || '50480795970' }}
+          BUILD_ID: ${{ inputs.build || '50482985068' }}
         run: |
           test "$(uname -m)" = arm64
           case "$BUILD_ID" in
+            50482985068) sha=a19cf589569b542aa074bccceb6ac6c3f8aa3988 ;;
             50480795970) sha=6cb008b10150a3edf1277535c0be5a8b4a4bb7fb ;;
             50475590210) sha=a95d50db4b51cec67cf80669b08ec557f351905b ;;
             50473842242) sha=a969726aa9eb0eae611112769943e979aa152e60 ;;
