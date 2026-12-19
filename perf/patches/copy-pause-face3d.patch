@@ -1,0 +1,175 @@
+diff --git a/crates/ocs_render/src/scene/pipeline/builder.rs b/crates/ocs_render/src/scene/pipeline/builder.rs
+index 32672fb20..7b4322ea7 100644
+--- a/crates/ocs_render/src/scene/pipeline/builder.rs
++++ b/crates/ocs_render/src/scene/pipeline/builder.rs
+@@ -2408,6 +2408,7 @@ impl Pipeline {
+             cached_mesh_source: None,
+             cached_face3d_source: None,
+             cached_face3d_depth_source: None,
++            cached_face3d_depth_fingerprint: None,
+             cached_fill_mode: false,
+             cached_epoch: (u64::MAX, u64::MAX, u64::MAX),
+             cached_wire_id: u64::MAX,
+diff --git a/crates/ocs_render/src/scene/pipeline/face3d_gpu.rs b/crates/ocs_render/src/scene/pipeline/face3d_gpu.rs
+index 97802ddba..018940b3b 100644
+--- a/crates/ocs_render/src/scene/pipeline/face3d_gpu.rs
++++ b/crates/ocs_render/src/scene/pipeline/face3d_gpu.rs
+@@ -591,3 +591,87 @@ fn upload_chunks(
+         })
+         .collect()
+ }
++
++/// A digest of what the face/fill buffers take from the draw-depth map: the
++/// depth of every wire that carries fill triangles (block-instance fills
++/// included) and of every 3DFACE wire. Fill geometry itself is covered by
++/// the wire-content gate, so only its position and size go in here.
++/// Adding one line to a drawing gives it a new depth map; when this digest is
++/// unchanged the rebuilt buffers would be the same, and rebuilding them
++/// walked every wire of the drawing (~170 ms with a large xref) on each edit.
++pub fn fill_depth_fingerprint(
++    face3d_wires: &[WireModel],
++    all_wires: &[WireModel],
++    depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
++) -> u64 {
++    use crate::par::prelude::*;
++    use std::hash::{Hash, Hasher};
++    // Keyed by handle, not position: a new line placed among the wires
++    // shifts positions without changing what the fill buffers hold.
++    let item = |wire: &WireModel| -> u64 {
++        let mut hasher = rustc_hash::FxHasher::default();
++        wire.name.hash(&mut hasher);
++        wire.fill_tris.len().hash(&mut hasher);
++        super::wire_gpu::wire_draw_depth(wire, depth_map)
++            .to_bits()
++            .hash(&mut hasher);
++        hasher.finish()
++    };
++    let fills = all_wires
++        .par_iter()
++        .filter(|wire| !wire.fill_tris.is_empty())
++        .map(item)
++        .reduce(|| 0u64, u64::wrapping_add);
++    let faces = face3d_wires
++        .iter()
++        .map(item)
++        .fold(0x9e37_79b9_7f4a_7c15u64, u64::wrapping_add);
++    fills.rotate_left(1) ^ faces
++}
++
++#[cfg(test)]
++mod fill_depth_fingerprint_tests {
++    use super::*;
++
++    fn wire(handle: u64, filled: bool) -> WireModel {
++        let mut wire = WireModel::solid(handle.to_string(), Vec::new(), [1.; 4], false);
++        if filled {
++            wire.fill_tris = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into();
++        }
++        wire
++    }
++
++    #[test]
++    fn new_depth_for_an_unfilled_wire_keeps_the_digest() {
++        let wires = vec![wire(1, true), wire(2, false)];
++        let before: rustc_hash::FxHashMap<u64, [f32; 2]> =
++            [(1, [0.2, 0.]), (2, [0.4, 0.])].into_iter().collect();
++        // A copied line gets a depth between the others; the fill keeps its own.
++        let mut after = before.clone();
++        after.insert(2, [0.3, 0.]);
++        after.insert(3, [0.5, 0.]);
++        assert_eq!(
++            fill_depth_fingerprint(&[], &wires, &before),
++            fill_depth_fingerprint(&[], &wires, &after)
++        );
++    }
++
++    #[test]
++    fn moved_fill_depth_changes_the_digest() {
++        let wires = vec![wire(1, true), wire(2, false)];
++        let before: rustc_hash::FxHashMap<u64, [f32; 2]> =
++            [(1, [0.2, 0.]), (2, [0.4, 0.])].into_iter().collect();
++        let mut after = before.clone();
++        after.insert(1, [0.6, 0.]);
++        assert_ne!(
++            fill_depth_fingerprint(&[], &wires, &before),
++            fill_depth_fingerprint(&[], &wires, &after)
++        );
++        // 3DFACE wires count too.
++        let faces = vec![wire(1, false)];
++        assert_ne!(
++            fill_depth_fingerprint(&faces, &[], &before),
++            fill_depth_fingerprint(&faces, &[], &after)
++        );
++    }
++}
+diff --git a/crates/ocs_render/src/scene/pipeline/mod.rs b/crates/ocs_render/src/scene/pipeline/mod.rs
+index 59a6661fa..6ea388d71 100644
+--- a/crates/ocs_render/src/scene/pipeline/mod.rs
++++ b/crates/ocs_render/src/scene/pipeline/mod.rs
+@@ -594,6 +594,10 @@ pub struct Pipeline {
+     pub cached_mesh_source: Option<std::sync::Arc<Vec<MeshLodSet>>>,
+     pub cached_face3d_source: Option<std::sync::Arc<Vec<WireModel>>>,
+     pub cached_face3d_depth_source: Option<std::sync::Weak<rustc_hash::FxHashMap<u64, [f32; 2]>>>,
++    /// Draw depths of the wires the face/fill buffers were last built from
++    /// (see [`face3d_gpu::fill_depth_fingerprint`]): a new depth map that
++    /// leaves every filled wire's depth alone needs no rebuild.
++    pub cached_face3d_depth_fingerprint: Option<u64>,
+     pub cached_fill_mode: bool,
+     /// Last `(geometry_epoch, camera_generation)` value for which GPU buffers
+     /// were uploaded. We re-upload when either side changes — pan/zoom bumps
+@@ -5047,6 +5051,7 @@ analytic={:.1} regular={:.1} blocks={:.1}",
+         self.cached_mesh_source = None;
+         self.cached_face3d_source = None;
+         self.cached_face3d_depth_source = None;
++        self.cached_face3d_depth_fingerprint = None;
+         self.wire_cull_key = (u64::MAX, u64::MAX, 0, 0);
+         self.wire_cull_view = None;
+         self.hatch_lod_key = (usize::MAX, u64::MAX, 0, 0, false);
+diff --git a/crates/ocs_render/src/scene/view/render.rs b/crates/ocs_render/src/scene/view/render.rs
+index 6a4c82cdb..164823c7e 100644
+--- a/crates/ocs_render/src/scene/view/render.rs
++++ b/crates/ocs_render/src/scene/view/render.rs
+@@ -1409,6 +1409,35 @@ impl Primitive {
+             let face_fill_mode_changed = face3d_fill_active != inner.cached_face3d_key.1;
+             let solid_fill_mode_changed = solid_fill_active != inner.cached_face3d_key.2;
+             let solid_visibility_changed = solid_visibility_key != inner.cached_face3d_key.3;
++            // A new depth map alone (every edit makes one) leaves the buffers
++            // as they are unless a filled wire's depth moved.
++            let only_depth_changed = face_depth_changed
++                && !face_source_changed
++                && !face_wire_changed
++                && !face_fill_mode_changed
++                && !solid_fill_mode_changed
++                && !solid_visibility_changed;
++            let depth_fingerprint = (only_depth_changed
++                || face_source_changed
++                || face_depth_changed
++                || face_wire_changed
++                || face_fill_mode_changed
++                || solid_fill_mode_changed
++                || solid_visibility_changed)
++                .then(|| {
++                    crate::scene::pipeline::face3d_gpu::fill_depth_fingerprint(
++                        &vp.face3d_wires[..],
++                        &vp_wires[..],
++                        &draw_depths,
++                    )
++                });
++            let face_depth_changed = face_depth_changed
++                && !(only_depth_changed
++                    && depth_fingerprint.is_some()
++                    && depth_fingerprint == inner.cached_face3d_depth_fingerprint);
++            if !face_depth_changed && only_depth_changed {
++                inner.cached_face3d_depth_source = Some(Arc::downgrade(&draw_depths));
++            }
+             if face_source_changed
+                 || face_depth_changed
+                 || face_wire_changed
+@@ -1443,6 +1472,7 @@ impl Primitive {
+                 );
+                 inner.cached_face3d_source = Some(Arc::clone(&vp.face3d_wires));
+                 inner.cached_face3d_depth_source = Some(Arc::downgrade(&draw_depths));
++                inner.cached_face3d_depth_fingerprint = depth_fingerprint;
+             }
+             inner.cached_face3d_key = (
+                 vp.wire_content_id,
