@@ -591,3 +591,87 @@ fn upload_chunks(
         })
         .collect()
 }
+
+/// A digest of what the face/fill buffers take from the draw-depth map: the
+/// depth of every wire that carries fill triangles (block-instance fills
+/// included) and of every 3DFACE wire. Fill geometry itself is covered by
+/// the wire-content gate, so only its position and size go in here.
+/// Adding one line to a drawing gives it a new depth map; when this digest is
+/// unchanged the rebuilt buffers would be the same, and rebuilding them
+/// walked every wire of the drawing (~170 ms with a large xref) on each edit.
+pub fn fill_depth_fingerprint(
+    face3d_wires: &[WireModel],
+    all_wires: &[WireModel],
+    depth_map: &rustc_hash::FxHashMap<u64, [f32; 2]>,
+) -> u64 {
+    use crate::par::prelude::*;
+    use std::hash::{Hash, Hasher};
+    // Keyed by handle, not position: a new line placed among the wires
+    // shifts positions without changing what the fill buffers hold.
+    let item = |wire: &WireModel| -> u64 {
+        let mut hasher = rustc_hash::FxHasher::default();
+        wire.name.hash(&mut hasher);
+        wire.fill_tris.len().hash(&mut hasher);
+        super::wire_gpu::wire_draw_depth(wire, depth_map)
+            .to_bits()
+            .hash(&mut hasher);
+        hasher.finish()
+    };
+    let fills = all_wires
+        .par_iter()
+        .filter(|wire| !wire.fill_tris.is_empty())
+        .map(item)
+        .reduce(|| 0u64, u64::wrapping_add);
+    let faces = face3d_wires
+        .iter()
+        .map(item)
+        .fold(0x9e37_79b9_7f4a_7c15u64, u64::wrapping_add);
+    fills.rotate_left(1) ^ faces
+}
+
+#[cfg(test)]
+mod fill_depth_fingerprint_tests {
+    use super::*;
+
+    fn wire(handle: u64, filled: bool) -> WireModel {
+        let mut wire = WireModel::solid(handle.to_string(), Vec::new(), [1.; 4], false);
+        if filled {
+            wire.fill_tris = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].into();
+        }
+        wire
+    }
+
+    #[test]
+    fn new_depth_for_an_unfilled_wire_keeps_the_digest() {
+        let wires = vec![wire(1, true), wire(2, false)];
+        let before: rustc_hash::FxHashMap<u64, [f32; 2]> =
+            [(1, [0.2, 0.]), (2, [0.4, 0.])].into_iter().collect();
+        // A copied line gets a depth between the others; the fill keeps its own.
+        let mut after = before.clone();
+        after.insert(2, [0.3, 0.]);
+        after.insert(3, [0.5, 0.]);
+        assert_eq!(
+            fill_depth_fingerprint(&[], &wires, &before),
+            fill_depth_fingerprint(&[], &wires, &after)
+        );
+    }
+
+    #[test]
+    fn moved_fill_depth_changes_the_digest() {
+        let wires = vec![wire(1, true), wire(2, false)];
+        let before: rustc_hash::FxHashMap<u64, [f32; 2]> =
+            [(1, [0.2, 0.]), (2, [0.4, 0.])].into_iter().collect();
+        let mut after = before.clone();
+        after.insert(1, [0.6, 0.]);
+        assert_ne!(
+            fill_depth_fingerprint(&[], &wires, &before),
+            fill_depth_fingerprint(&[], &wires, &after)
+        );
+        // 3DFACE wires count too.
+        let faces = vec![wire(1, false)];
+        assert_ne!(
+            fill_depth_fingerprint(&faces, &[], &before),
+            fill_depth_fingerprint(&faces, &[], &after)
+        );
+    }
+}

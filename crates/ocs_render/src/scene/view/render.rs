@@ -1497,6 +1497,35 @@ impl Primitive {
             let face_fill_mode_changed = face3d_fill_active != inner.cached_face3d_key.1;
             let solid_fill_mode_changed = solid_fill_active != inner.cached_face3d_key.2;
             let solid_visibility_changed = solid_visibility_key != inner.cached_face3d_key.3;
+            // A new depth map alone (every edit makes one) leaves the buffers
+            // as they are unless a filled wire's depth moved.
+            let only_depth_changed = face_depth_changed
+                && !face_source_changed
+                && !face_wire_changed
+                && !face_fill_mode_changed
+                && !solid_fill_mode_changed
+                && !solid_visibility_changed;
+            let depth_fingerprint = (only_depth_changed
+                || face_source_changed
+                || face_depth_changed
+                || face_wire_changed
+                || face_fill_mode_changed
+                || solid_fill_mode_changed
+                || solid_visibility_changed)
+                .then(|| {
+                    crate::scene::pipeline::face3d_gpu::fill_depth_fingerprint(
+                        &vp.face3d_wires[..],
+                        &vp_wires[..],
+                        &draw_depths,
+                    )
+                });
+            let face_depth_changed = face_depth_changed
+                && !(only_depth_changed
+                    && depth_fingerprint.is_some()
+                    && depth_fingerprint == inner.cached_face3d_depth_fingerprint);
+            if !face_depth_changed && only_depth_changed {
+                inner.cached_face3d_depth_source = Some(Arc::downgrade(&draw_depths));
+            }
             if face_source_changed
                 || face_depth_changed
                 || face_wire_changed
@@ -1531,6 +1560,7 @@ impl Primitive {
                 );
                 inner.cached_face3d_source = Some(Arc::clone(&vp.face3d_wires));
                 inner.cached_face3d_depth_source = Some(Arc::downgrade(&draw_depths));
+                inner.cached_face3d_depth_fingerprint = depth_fingerprint;
             }
             inner.cached_face3d_key = (
                 vp.wire_content_id,
