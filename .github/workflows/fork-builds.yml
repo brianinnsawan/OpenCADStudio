@@ -1,0 +1,37 @@
+name: Fork builds (performance fixes)
+
+# Builds the Windows and macOS apps for any push to a `perf/**` or `claude/**`
+# branch, or on demand from the Actions tab. Nothing is published: download
+# the results from the run page, under "Artifacts".
+#   Windows: OpenCADStudio-windows-x86_64 (portable .exe + unsigned .msi)
+#   macOS:   OpenCADStudio-macos-arm64-dmg (Apple silicon), ...-x86_64-dmg (Intel)
+# The builds are unsigned / ad-hoc signed. On Windows, SmartScreen may say
+# "Windows protected your PC": choose More info > Run anyway. On macOS, the
+# first time, right-click the app > Open (or System Settings > Privacy &
+# Security > Open Anyway).
+
+on:
+  push:
+    branches: ['perf/**', 'claude/**']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: fork-builds-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.repository != 'HakanSeven12/OpenCADStudio'
+    uses: ./.github/workflows/release.yml
+    with:
+      target: windows
+
+  macos:
+    if: github.repository != 'HakanSeven12/OpenCADStudio'
+    uses: ./.github/workflows/release.yml
+    with:
+      target: macos
