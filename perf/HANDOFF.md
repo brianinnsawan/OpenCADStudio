@@ -25,6 +25,11 @@ Commits on the branch, oldest first:
 | perf: skip face3d/fill upload when only the draw-depth map Arc changed | Fix 3 |
 | ci: build Windows and macOS apps for fork branches | Online builds |
 | docs: performance handoff notes and patches | This folder |
+| fix(render): wasm32 build of fill_depth_fingerprint | Fix 3 follow-up |
+
+The patch files in `perf/patches/` predate the wasm32 follow-up: `copy-pause-face3d.patch`
+and `all-fixes-v2.patch` use rayon's two-argument `reduce`, which does not compile for the
+web build. The branch has the corrected code.
 
 ## Online builds (GitHub Actions)
 

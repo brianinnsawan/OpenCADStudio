@@ -620,8 +620,11 @@ pub fn fill_depth_fingerprint(
     let fills = all_wires
         .par_iter()
         .filter(|wire| !wire.fill_tris.is_empty())
-        .map(item)
-        .reduce(|| 0u64, u64::wrapping_add);
+        .map(|wire| std::num::Wrapping(item(wire)))
+        // `sum` of `Wrapping` (not rayon's two-argument `reduce`) so the
+        // sequential wasm32 shim of `par_iter` compiles too.
+        .sum::<std::num::Wrapping<u64>>()
+        .0;
     let faces = face3d_wires
         .iter()
         .map(item)
