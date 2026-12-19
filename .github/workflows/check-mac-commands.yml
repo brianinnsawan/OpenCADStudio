@@ -1,0 +1,63 @@
+name: Check packaged Apple silicon Xref commands
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Packaged Mac build
+        type: choice
+        required: true
+        options:
+          - '50475590210'
+          - '50473842242'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    if: github.repository == 'brianinnsawan/OpenCADStudio' && github.ref == 'refs/heads/codex/mac-command-check'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: perf/commands
+      - name: Fetch the existing fork build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ inputs.build }}
+        run: |
+          test "$(uname -m)" = arm64
+          case "$BUILD_ID" in
+            50475590210) sha=a95d50db4b51cec67cf80669b08ec557f351905b ;;
+            50473842242) sha=a969726aa9eb0eae611112769943e979aa152e60 ;;
+            *) exit 1 ;;
+          esac
+          test "$(gh run view "$BUILD_ID" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha)" = "$sha"
+          gh run download "$BUILD_ID" --repo "$GITHUB_REPOSITORY" -n OpenCADStudio-macos-arm64-dmg -D "$RUNNER_TEMP/package"
+      - name: Check the packaged app and make disposable drawings
+        run: |
+          volume="$RUNNER_TEMP/disk"
+          mkdir -p "$volume"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$RUNNER_TEMP/package/OpenCADStudio.dmg"
+          codesign --verify --deep --strict "$volume/OpenCADStudio.app"
+          ditto "$volume/OpenCADStudio.app" "$RUNNER_TEMP/OpenCADStudio.app"
+          hdiutil detach "$volume"
+          exe="$RUNNER_TEMP/OpenCADStudio.app/Contents/MacOS/OpenCADStudio"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --only-binary=:all: ezdxf==1.4.5
+          "$RUNNER_TEMP/venv/bin/python" perf/commands/fixture.py "$RUNNER_TEMP/drawings"
+          for name in floor normal; do
+            "$exe" --export "$RUNNER_TEMP/drawings/$name.dxf" "$RUNNER_TEMP/drawings/$name.dwg"
+          done
+      - name: Check desktop commands and undo in the running editor
+        run: |
+          python3 perf/commands/benchmark.py "$RUNNER_TEMP/OpenCADStudio.app/Contents/MacOS/OpenCADStudio" "$RUNNER_TEMP/drawings" "$RUNNER_TEMP/results" 4
+      - name: Retain synthetic test data
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: apple-silicon-command-timings
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn
+          retention-days: 7
