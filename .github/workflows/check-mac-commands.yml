@@ -10,6 +10,7 @@ on:
         type: choice
         required: true
         options:
+          - '50480795970'
           - '50475590210'
           - '50473842242'
 permissions:
@@ -19,21 +20,21 @@ jobs:
   wait-for-package:
     if: github.repository == 'brianinnsawan/OpenCADStudio' && github.ref == 'refs/heads/codex/mac-command-check'
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 135
     steps:
       - name: Wait for the Apple silicon artifact before reserving a Mac
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_ID: ${{ inputs.build || '50475590210' }}
+          BUILD_ID: ${{ inputs.build || '50480795970' }}
         run: |
-          for attempt in {1..60}; do
+          for attempt in {1..65}; do
             data=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID/artifacts")
             if jq -e '.artifacts | any(.name=="OpenCADStudio-macos-arm64-dmg" and .expired==false)' <<<"$data"; then
               exit 0
             fi
             state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID/jobs" --jq '.jobs[] | select(.name|startswith("macos / build-macos (arm64,")) | .conclusion')
             case "$state" in failure|cancelled|timed_out) echo "Mac build $state"; exit 1 ;; esac
-            sleep 60
+            sleep 120
           done
           exit 1
   check:
@@ -49,10 +50,11 @@ jobs:
       - name: Fetch the existing fork build
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_ID: ${{ inputs.build || '50475590210' }}
+          BUILD_ID: ${{ inputs.build || '50480795970' }}
         run: |
           test "$(uname -m)" = arm64
           case "$BUILD_ID" in
+            50480795970) sha=6cb008b10150a3edf1277535c0be5a8b4a4bb7fb ;;
             50475590210) sha=a95d50db4b51cec67cf80669b08ec557f351905b ;;
             50473842242) sha=a969726aa9eb0eae611112769943e979aa152e60 ;;
             *) exit 1 ;;
