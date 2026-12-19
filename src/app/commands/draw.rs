@@ -1282,7 +1282,7 @@ fn start_move(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
         app.tabs[i].active_cmd = Some(Box::new(cmd));
     } else {
         use crate::modules::draw::modify::translate::MoveCommand;
-        let wires = app.tabs[i].scene.wire_models_for(&handles);
+        let wires = app.tabs[i].scene.translation_preview_wires(&handles);
         let new_cmd = MoveCommand::new(handles, wires);
         app.command_line.push_info(&new_cmd.prompt());
         app.tabs[i].active_cmd = Some(Box::new(new_cmd));
@@ -4179,7 +4179,7 @@ fn start_copy(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<T
         app.tabs[i].active_cmd = Some(Box::new(cmd));
     } else {
         use crate::modules::draw::modify::copy::CopyCommand;
-        let wires = app.tabs[i].scene.wire_models_for(&handles);
+        let wires = app.tabs[i].scene.translation_preview_wires(&handles);
         let new_cmd = CopyCommand::new(handles, wires);
         app.command_line.push_info(&new_cmd.prompt());
         app.tabs[i].active_cmd = Some(Box::new(new_cmd));

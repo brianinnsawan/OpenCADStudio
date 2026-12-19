@@ -448,6 +448,17 @@ impl Scene {
         self.selection.borrow_mut().gesture.preview_box = None;
     }
 
+    /// MOVE and COPY apply the edit to the handles. The wire snapshot is
+    /// only for the moving ghost. With DRAGMODE off the commands still
+    /// emit their own rubber band, without expanding a whole selected Xref.
+    pub fn translation_preview_wires(&self, handles: &[Handle]) -> Vec<WireModel> {
+        if self.session.document.header.drag_mode == 0 {
+            Vec::new()
+        } else {
+            self.wire_models_for(handles)
+        }
+    }
+
     pub fn wire_models_for(&self, handles: &[document::Handle]) -> Vec<WireModel> {
         let context = std::cell::OnceCell::new();
         let wires = handles
@@ -833,6 +844,19 @@ mod tests {
         let resolved = contexts_resolved(|| wires = s.wire_models_for(&handles));
         assert_eq!(wires.len(), 25, "one wire for each line");
         assert_eq!(resolved, 1, "not one for each of the 25 entities");
+    }
+
+    #[test]
+    fn translation_ghost_obeys_dragmode_without_changing_general_previews() {
+        let mut scene = Scene::new();
+        let h = scene.add_entity(line(4.0));
+        scene.session.document.header.drag_mode = 0;
+        assert!(scene.translation_preview_wires(&[h]).is_empty());
+        assert_eq!(scene.wire_models_for(&[h]).len(), 1);
+        for mode in [1, 2] {
+            scene.session.document.header.drag_mode = mode;
+            assert_eq!(scene.translation_preview_wires(&[h]).len(), 1);
+        }
     }
 
     #[test]

@@ -20,6 +20,14 @@ fn pe_url_strings(entity: &EntityType) -> impl Iterator<Item = &str> {
         })
 }
 
+pub(super) struct LeaderLinks {
+    epoch: u64,
+    by_annotation: HashMap<Handle, Vec<Handle>>,
+    // Include the old identities so a removal or type replacement cannot
+    // leave a link behind when its LEADER is no longer in the document.
+    linked: HashSet<Handle>,
+}
+
 pub(super) struct SelectionTypes {
     epoch: u64,
     block: Handle,
@@ -70,40 +78,46 @@ impl Scene {
     }
 
     // ── Selection ─────────────────────────────────────────────────────────
-    /// Treat a classic LEADER and its attached annotation as one logical object.
-    /// Clicking/copying/deleting either side expands to the complete pair.
-    /// Every LEADER that points at `annotation`, resolved once per
-    /// `geometry_epoch` rather than by walking the document per handle.
-    fn leaders_by_annotation(&self) -> std::cell::Ref<'_, (u64, HashMap<Handle, Vec<Handle>>)> {
-        {
-            let cache = self.caches.leaders_by_annotation_cache.borrow();
-            if cache
-                .as_ref()
-                .is_some_and(|(epoch, _)| *epoch == self.epochs.geometry_epoch)
-            {
-                drop(cache);
-                return std::cell::Ref::map(self.caches.leaders_by_annotation_cache.borrow(), |c| {
-                    c.as_ref().unwrap()
-                });
-            }
-        }
-        let mut by_annotation: HashMap<Handle, Vec<Handle>> = HashMap::default();
-        for entity in self.session.document.entities() {
-            if let EntityType::Leader(leader) = entity {
-                if !leader.annotation_handle.is_null() {
-                    by_annotation
-                        .entry(leader.annotation_handle)
-                        .or_default()
-                        .push(entity.common().handle);
+    /// COPY asks for linked annotations immediately after adding entities.
+    /// Reuse the reverse index if the geometry journal proves no link changed.
+    fn leaders_by_annotation(&self) -> std::cell::Ref<'_, LeaderLinks> {
+        let cache = &self.caches.leaders_by_annotation_cache;
+        let epoch = self.epochs.geometry_epoch;
+        let current = cache.borrow().as_ref().map(|links| links.epoch);
+        if current != Some(epoch) {
+            let mut cached = cache.borrow_mut();
+            if let Some(links) = cached.as_mut() {
+                if self.replay_since(links.epoch).is_some_and(|changes| {
+                    changes.iter().all(|(handle, _)| {
+                        !links.linked.contains(handle)
+                            && !matches!(
+                                self.session.document.get_entity(*handle),
+                                Some(EntityType::Leader(_))
+                            )
+                    })
+                }) {
+                    links.epoch = epoch;
                 }
             }
+            if cached.as_ref().is_none_or(|links| links.epoch != epoch) {
+                let mut by_annotation: HashMap<Handle, Vec<Handle>> = HashMap::default();
+                let mut linked = HashSet::default();
+                for entity in self.session.document.entities() {
+                    if let EntityType::Leader(leader) = entity {
+                        if !leader.annotation_handle.is_null() {
+                            let handle = entity.common().handle;
+                            by_annotation.entry(leader.annotation_handle).or_default().push(handle);
+                            linked.insert(handle);
+                        }
+                    }
+                }
+                *cached = Some(LeaderLinks { epoch, by_annotation, linked });
+            }
         }
-        *self.caches.leaders_by_annotation_cache.borrow_mut() = Some((self.epochs.geometry_epoch, by_annotation));
-        std::cell::Ref::map(self.caches.leaders_by_annotation_cache.borrow(), |c| {
-            c.as_ref().unwrap()
-        })
+        std::cell::Ref::map(cache.borrow(), |c| c.as_ref().unwrap())
     }
 
+    /// Treat a classic LEADER and its attached annotation as one logical object.
     fn expanded_with_leaders(&self, handles: &[Handle]) -> Vec<Handle> {
         let leaders = self.leaders_by_annotation();
         let mut expanded = Vec::with_capacity(handles.len());
@@ -115,7 +129,7 @@ impl Scene {
                     expanded.push(leader.annotation_handle);
                 }
             }
-            if let Some(pointing) = leaders.1.get(&handle) {
+            if let Some(pointing) = leaders.by_annotation.get(&handle) {
                 expanded.extend(pointing.iter().copied());
             }
             expanded[start..].sort_unstable_by_key(Handle::value);
@@ -1963,6 +1977,32 @@ mod tests {
             one_at_a_time.selected_handles_in_order(),
             "the bulk removal must leave the same selection in the same order",
         );
+    }
+
+    #[test]
+    fn leader_index_survives_plain_edits_but_tracks_links_and_removals() {
+        use document::entities::{Leader, Line};
+        let mut scene = Scene::new();
+        let first = scene.add_entity(EntityType::Line(Line::new()));
+        let second = scene.add_entity(EntityType::Line(Line::new()));
+        assert!(scene.leaders_by_annotation().by_annotation.is_empty());
+        let mut leader = Leader::default();
+        leader.annotation_handle = first;
+        let h = scene.add_entity(EntityType::Leader(leader));
+        let kept = scene.leaders_by_annotation().by_annotation[&first].as_ptr();
+        let plain = scene.add_entity(EntityType::Line(Line::new()));
+        assert_eq!(scene.leaders_by_annotation().by_annotation[&first].as_ptr(), kept);
+        scene.erase_entities(&[plain]);
+        assert_eq!(scene.leaders_by_annotation().by_annotation[&first].as_ptr(), kept);
+        let Some(EntityType::Leader(mut edited)) = scene.session.document.get_entity(h).cloned() else {
+            panic!("expected a leader");
+        };
+        edited.annotation_handle = second;
+        assert!(scene.update_entity(EntityType::Leader(edited)));
+        assert!(!scene.leaders_by_annotation().by_annotation.contains_key(&first));
+        assert_eq!(scene.leaders_by_annotation().by_annotation[&second], vec![h]);
+        scene.erase_entities(&[h]);
+        assert!(scene.leaders_by_annotation().by_annotation.is_empty());
     }
 
     #[test]
