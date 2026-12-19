@@ -378,6 +378,10 @@ const VIEWCUBE_HIT_SIZE: f32 = VIEWCUBE_REGION_PX;
 /// stops for good once enough of its armed timeouts were replaced, and with
 /// it the control poll that carries the embed bridge, web automation and
 /// drop-open — a few seconds after load (#1775, #3882).
+/// How often the command-line overlay checks for history lines whose visible
+/// time ran out. A line disappears at most this late.
+const HISTORY_EXPIRY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 #[cfg(not(target_arch = "wasm32"))]
 fn every(period: std::time::Duration) -> Subscription<iced::time::Instant> {
     iced::time::every(period)
@@ -5136,8 +5140,24 @@ impl OpenCADStudio {
         // recently-pushed history entry that is expiring, re-render every frame so the
         // entry disappears at the moment its visible window expires.
         // The subscription auto-stops once no entry is expiring.
-        let history_tick = if self.command_line.has_expiring_history() || self.input_search_pending() {
+        //
+        // An entry leaves at a hard cut-off (it does not fade by opacity), so
+        // a coarse timer is enough to drop it on time. Asking for every
+        // display frame here redrew the whole window, drawing included, at
+        // the refresh rate for the full fade time after every command:
+        // ~180 redraws per command at the default 3 s, whose cost grows with
+        // everything drawn (a large xref made a one-line ERASE cost seconds).
+        let history_tick = if self.input_search_pending() {
             crate::app::tool_windows::main_window_frames().map(Message::Tick)
+        } else if self.command_line.has_expiring_history() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                every(HISTORY_EXPIRY_POLL).map(Message::Tick)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                every(HISTORY_EXPIRY_POLL).map(|_| Message::Tick(iced::time::Instant::now()))
+            }
         } else {
             Subscription::none()
         };
